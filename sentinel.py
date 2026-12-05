@@ -498,7 +498,12 @@ def is_mine(*texts):
 
 def coretemp_shortlog_lines(text):
     """GIT PULL gövdesindeki "hwmon: (coretemp) ..." shortlog satırları."""
-    return [m.group(0).strip() for m in _RE_SHORTLOG_CORETEMP.finditer(text or "")]
+    lines = []
+    for m in _RE_SHORTLOG_CORETEMP.finditer(text or ""):
+        line = re.sub(r"\s*\(\d{4}-\d\d-\d\d [^)]*\)\s*$", "", m.group(0).strip())
+        if line not in lines:
+            lines.append(line)
+    return lines
 
 
 def touches_coretemp_diff(text):

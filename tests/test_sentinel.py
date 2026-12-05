@@ -534,6 +534,7 @@ class PlainMessageTest(unittest.TestCase):
         self.assertIn("hwmon: (coretemp) Fix missing sensors with uneven core counts", text)
         self.assertNotIn("geçerken", text)
         self.assertNotIn("dokunmuyor", text)
+        self.assertEqual(text.count("Fix missing sensors with uneven core counts"), 1)
 
     def test_git_pull_without_coretemp_stays_white(self):
         body = ("Hi Linus,\n\nAveline Noir (1):\n      hwmon: (it87) Fix X\n\n"
