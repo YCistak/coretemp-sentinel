@@ -517,6 +517,44 @@ class PlainMessageTest(unittest.TestCase):
         group = sentinel.build_lore_groups(items)[0]
         self.assertEqual(sentinel.lore_relevance(group), "yellow")
 
+    def test_git_pull_fixture_touches_coretemp(self):
+        import email
+        raw = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "fixture_git_pull_hwmon_fixes_v7.4-rc6.eml"),
+                   "rb").read()
+        msg = email.message_from_bytes(raw)
+        body = msg.get_payload(decode=True).decode("utf-8", "replace")
+        self.assertTrue(sentinel.touches_coretemp_diff(body))
+        items = [lore_item(msg["Subject"], "Guenter Roeck", "2026-12-05T18:40:25Z", body)]
+        group = sentinel.build_lore_groups(items)[0]
+        self.assertEqual(sentinel.lore_relevance(group), "yellow")
+        text = sentinel.compose_lore_message(group)["text"]
+        self.assertIn("🟡 coretemp yaması içeren bir GIT PULL", text.split("\n")[0])
+        self.assertIn("Linus'a gönderdi", text)
+        self.assertIn("hwmon: (coretemp) Fix missing sensors with uneven core counts", text)
+        self.assertNotIn("geçerken", text)
+        self.assertNotIn("dokunmuyor", text)
+
+    def test_git_pull_without_coretemp_stays_white(self):
+        body = ("Hi Linus,\n\nAveline Noir (1):\n      hwmon: (it87) Fix X\n\n"
+                " drivers/hwmon/it87.c | 12 ++++++++----\n 1 file changed\n")
+        self.assertFalse(sentinel.touches_coretemp_diff(body))
+        items = [lore_item("[GIT PULL] hwmon fixes for v7.4-rc6", "Guenter Roeck",
+                           "2026-12-05T18:40:25Z", body + "\nmentions coretemp once")]
+        group = sentinel.build_lore_groups(items)[0]
+        self.assertEqual(sentinel.lore_relevance(group), "white")
+        text = sentinel.compose_lore_message(group)["text"]
+        self.assertIn("geçerken anılıyor", text.split("\n")[0])
+
+    def test_git_pull_with_my_name_stays_red(self):
+        body = ("Bertizlio (1):\n      hwmon: (coretemp) Fix X\n\n"
+                " drivers/hwmon/coretemp.c | 2 +-\n")
+        items = [lore_item("[GIT PULL] hwmon fixes", "Guenter Roeck",
+                           "2026-12-05T18:40:25Z", body)]
+        group = sentinel.build_lore_groups(items)[0]
+        self.assertEqual(sentinel.lore_relevance(group), "red")
+        self.assertIn("🔴", sentinel.compose_lore_message(group)["text"].split("\n")[0])
+
     def test_red_for_my_email_and_name(self):
         for who, body in [("Asaf Nuri Bertizlioğlu", "x coretemp"),
                           ("Biri", "Cc: Asaf <ycistak@gmail.com>\ncoretemp"),
