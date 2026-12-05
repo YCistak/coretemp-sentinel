@@ -465,11 +465,15 @@ MY_NAME_HINTS = ["bertizlio", "ycistak"]
 VERDICTS = {
     "red": "🔴 Senin yaman hakkında — bakman lazım",
     "yellow": "🟡 coretemp.c'yi değiştiren bir yama — incele ve test et",
+    "yellow_pull": "🟡 coretemp yaması içeren bir GIT PULL",
     "white": "⚪ Bilgi: coretemp sadece geçerken anılıyor",
 }
 
 _RE_COREMAIN_DIFF = re.compile(
     r"(?m)^(?:diff --git |\+\+\+ |--- ).*drivers/hwmon/coretemp\.c")
+_RE_DIFFSTAT_CORETEMP = re.compile(r"(?m)^\s*drivers/hwmon/coretemp\.c\s*\|")
+_RE_SHORTLOG_CORETEMP = re.compile(r"(?m)^[ \t]*[\w/.+-]+: \(coretemp\)[^\n]*")
+_RE_GIT_PULL = re.compile(r"\[[^\]]*\bGIT PULL\b[^\]]*\]", re.I)
 _RE_VERSION = re.compile(r"\[[^\]]*?\bv(\d+)\b[^\]]*\]", re.I)
 _RE_NO_ISSUES = re.compile(r"no (?:issues|problems)|did not find any|found no", re.I)
 _RE_TAGS = re.compile(r"(?mi)^\s*(reviewed-by|acked-by|tested-by)\s*:")
@@ -492,9 +496,23 @@ def is_mine(*texts):
     return any(e in blob for e in MY_EMAILS) or any(h in blob for h in MY_NAME_HINTS)
 
 
+def coretemp_shortlog_lines(text):
+    """GIT PULL gövdesindeki "hwmon: (coretemp) ..." shortlog satırları."""
+    return [m.group(0).strip() for m in _RE_SHORTLOG_CORETEMP.finditer(text or "")]
+
+
 def touches_coretemp_diff(text):
-    """Metindeki diff drivers/hwmon/coretemp.c dosyasına dokunuyor mu?"""
-    return bool(_RE_COREMAIN_DIFF.search(text or ""))
+    """Metin coretemp.c'ye dokunuyor mu? Diff, diffstat satırı ya da "(coretemp)" shortlog'u.
+
+    GIT PULL mailleri diff taşımaz; yerine diffstat ve shortlog taşır.
+    """
+    text = text or ""
+    return bool(_RE_COREMAIN_DIFF.search(text) or _RE_DIFFSTAT_CORETEMP.search(text)
+                or _RE_SHORTLOG_CORETEMP.search(text))
+
+
+def is_git_pull(title):
+    return bool(_RE_GIT_PULL.search(title or ""))
 
 
 def render_message(level, info_lines, what, todo, link, original=None, verdict=None):
@@ -585,7 +603,18 @@ def explain_lore_group(group, level):
     firsts = [i for i in ordered if not _RE_REPLY_PREFIX.match(i.get("title", ""))]
     esc = html.escape
 
-    if firsts:
+    pull = next((i for i in firsts if is_git_pull(i.get("title", ""))), None)
+    pull_lines = coretemp_shortlog_lines(pull.get("summary", "")) if pull else []
+    if pull and level != "white":
+        who = esc(pull.get("author") or "Biri")
+        plain = short(_RE_BRACKET_TAG.sub(" ", display_subject(pull["title"])), 90)
+        intro = f"{who} \"{esc(plain)}\" çekme isteğini (GIT PULL) Linus'a gönderdi."
+        if pull_lines:
+            listed = "; ".join(esc(short(l, 100)) for l in pull_lines[:2])
+            intro += f" İçinde coretemp yaması var: {listed}."
+        else:
+            intro += " İçinde coretemp.c'ye dokunan bir değişiklik var."
+    elif firsts:
         first = firsts[0]
         plain = short(_RE_BRACKET_TAG.sub(" ", display_subject(first["title"])), 90)
         m = _RE_VERSION.search(first["title"])
@@ -644,6 +673,9 @@ def explain_lore_group(group, level):
             todo = "Linke tıklayıp kabul mesajını oku; başka bir şey yapman gerekmiyor."
         else:
             todo = "Linke tıklayıp cevabı oku; soru varsa cevap yaz."
+    elif pull:
+        todo = ("Göz at: yama Linus'un ana çekirdeğine girecek; kendi sisteminde sensör "
+                "sayısı bozulursa ya da yama seni ilgilendiriyorsa linke tıkla.")
     else:
         todo = TODO_REVIEW
     return sentences, todo
@@ -1105,8 +1137,11 @@ def compose_lore_message(group):
             f"({html.escape(meta)})"]
     newest = max(group["items"], key=lambda i: i.get("updated") or "")
     original = _english_excerpt(newest.get("summary", "")) if level != "white" else None
+    verdict = None
+    if level == "yellow" and any(is_git_pull(i.get("title", "")) for i in group["items"]):
+        verdict = VERDICTS["yellow_pull"]
     text = render_message(level, ["\n".join(info)], sentences, todo, group["link"],
-                          original=original)
+                          original=original, verdict=verdict)
     return {
         "source": "lore",
         "id": group["key"],
