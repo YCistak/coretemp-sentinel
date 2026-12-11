@@ -500,12 +500,12 @@ _RE_QUESTION = re.compile(
     r"is that a theoretic or a real problem|have you observed it on a real system", re.I)
 
 
-TODO_REVIEW = ("İncele ve test et: Claude'a yamayı Türkçe açıklat, canli-test.sh ile dene; "
-               "anladıysan Reviewed-by + Tested-by cevabı hazırlat. Maintainer başvurusu "
-               "için en değerli iş bu.")
+TODO_REVIEW = ("İncele, test et (canli-test.sh; istersen Claude'a yamayı Türkçe açıklat). "
+               "Anladıysan Reviewed-by/Tested-by ya da maintainer olarak Acked-by ver; "
+               "sorun varsa soru sor.")
 TODO_MAINTAINERS = ("Göz at: MAINTAINERS'ta coretemp girişi değişiyor; diff'teki M:/R: satırlarında "
                     "adın ve adresin doğru mu bak. Kod değişmiyor, test gerekmiyor.")
-TODO_GLANCE = "Göz at: coretemp'i etkiliyorsa yorum yapılabilir; etkilemiyorsa geç."
+TODO_GLANCE = "Göz at: coretemp'i etkiliyorsa incele, anladıysan yorum yap; etkilemiyorsa geç."
 TODO_BUG = ("Senin işlemcinde (i7-14700F) yeniden üretilebilir mi bak; üretilirse yama "
             "fırsatı.")
 
@@ -1253,7 +1253,7 @@ def compose_stable_message(group):
                 "taşıdı (stable backport)."]
         todo = ("İncele: eski daldaki coretemp.c ile karşılaştır (valid alanı, 0x7f/0xff "
                 "maske farkları); inceleme-adaylari/BENIOKU.md kontrol listesini kullan. "
-                "Doğruysa Reviewed-by, sorun varsa soru.")
+                "Doğruysa Reviewed-by/Acked-by ver, sorun varsa soru sor.")
     info = [f"📧 <i>{html.escape(short(group['title'], 160))}</i>", f"({html.escape(meta)})"]
     text = render_message("yellow", ["\n".join(info)], what, todo, group["link"],
                           verdict=verdict)

@@ -549,7 +549,8 @@ class PlainMessageTest(unittest.TestCase):
         self.assertEqual(sentinel.lore_relevance(group), "yellow")
         text = sentinel.compose_lore_message(group)["text"]
         self.assertIn("🟡", text.split("\n")[0])
-        self.assertIn("Reviewed-by + Tested-by", text)
+        self.assertIn("Acked-by", text)
+        self.assertNotIn("en değerli", text)
         self.assertIn("Biri", text)
         self.assertTrue(text.rstrip().endswith("https://lore/x"))
 
@@ -908,6 +909,22 @@ class AppliedRegexTest(unittest.TestCase):
 
 
 class ReviewTodoTest(unittest.TestCase):
+    def test_todo_texts_have_no_application_wording(self):
+        for t in (sentinel.TODO_REVIEW, sentinel.TODO_GLANCE, sentinel.TODO_MAINTAINERS):
+            self.assertNotIn("başvuru", t)
+            self.assertNotIn("en değerli", t)
+        self.assertIn("Reviewed-by/Tested-by", sentinel.TODO_REVIEW)
+        self.assertIn("Acked-by", sentinel.TODO_REVIEW)
+        self.assertIn("soru sor", sentinel.TODO_REVIEW)
+
+    def test_stable_todo_text(self):
+        items = [lore_item("[PATCH 6.6 12/99] hwmon: (coretemp) X", "Greg", "2026-11-16T08:00:00Z", "b")]
+        for it in items:
+            it["stable"] = True
+        g = sentinel.build_lore_groups(items)[0]
+        text = sentinel.compose_lore_message(g)["text"]
+        self.assertIn("Reviewed-by/Acked-by ver, sorun varsa soru sor", text)
+
     def test_patchwork_todo_by_level(self):
         self.assertEqual(sentinel._patchwork_todo("yellow", "x"), sentinel.TODO_REVIEW)
         self.assertEqual(sentinel._patchwork_todo("white", "x"), sentinel.TODO_GLANCE)
