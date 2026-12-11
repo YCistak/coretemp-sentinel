@@ -523,6 +523,15 @@ _RE_HEADER = re.compile(r"^([A-Za-z][A-Za-z0-9-]*)\s*:\s*(.*)$")
 _RE_CC_LINE = re.compile(r"^\s*(?:cc|bcc)\s*:\s*(.*)$", re.I)
 
 
+# Ortak maintainer(lar): yazar bunlardan biriyse ek not düşülür, kırmızı alarm verilmez.
+CO_MAINTAINERS = [{"name": "aveline", "email": "jm5905938@gmail.com"}]
+
+
+def is_co_maintainer(*texts):
+    blob = " ".join(t for t in texts if t).lower()
+    return any(c["name"] in blob or c["email"] in blob for c in CO_MAINTAINERS)
+
+
 def split_mail_headers(text):
     """Atom içeriğinin başındaki posta başlıklarını gövdeden ayırır: (başlıklar, gövde).
 
@@ -763,6 +772,9 @@ def explain_lore_group(group, level):
         else:
             reasons.append("Yazışmada adın geçiyor; coretemp maintainer'ı olarak sana "
                            "yöneltilmiş olabilir.")
+    if any(is_co_maintainer(i.get("author", "")) for i in items):
+        reasons.append("Ortak maintainer Aveline'in yaması; senin onayın/incelemen "
+                       "beklenebilir.")
     if level != "red" and any(mail_mentions(i)[1] for i in items):
         reasons.append("Sana Cc'lendi.")
     reasons = reasons[:2]
@@ -1047,7 +1059,7 @@ def _patchwork_todo(level, todo):
     return todo
 
 
-def _patchwork_sentences(level, sentence):
+def _patchwork_sentences(level, sentence, patch=None):
     cümleler = [sentence]
     if level == "red":
         cümleler.append("Bu senin gönderdiğin yama.")
@@ -1055,6 +1067,10 @@ def _patchwork_sentences(level, sentence):
         cümleler.append("Yama yalnızca MAINTAINERS dosyasındaki coretemp girişini değiştiriyor.")
     elif level == "white":
         cümleler.append("Yama coretemp.c'ye dokunmuyor, yalnızca aramaya takıldı.")
+    sub = (patch or {}).get("submitter") or {}
+    if is_co_maintainer(sub.get("name"), sub.get("email")):
+        cümleler.append("Ortak maintainer Aveline'in yaması; senin onayın/incelemen "
+                        "beklenebilir.")
     return cümleler
 
 
@@ -1120,7 +1136,7 @@ def check_patchwork(conn, config, is_baseline, messages):
                 sentence, todo = explain_patchwork_state(p_state, is_new=True)
                 text = render_message(
                     level, [f"🆕 <i>{title}</i>", f"({date_str} · {submitter})"],
-                    _patchwork_sentences(level, sentence),
+                    _patchwork_sentences(level, sentence, patch),
                     _patchwork_todo(level, todo), web_url)
             messages.append({
                 "source": "patchwork",
@@ -1149,7 +1165,7 @@ def check_patchwork(conn, config, is_baseline, messages):
                 "marks": [(p_id, "patchwork", title, p_state)],
                 "text": render_message(
                     level, [f"🔄 <i>{title}</i>", f"({date_str} · {submitter})"],
-                    _patchwork_sentences(level, sentence),
+                    _patchwork_sentences(level, sentence, patch),
                     _patchwork_todo(level, todo), web_url),
             })
 

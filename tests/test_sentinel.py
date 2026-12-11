@@ -675,6 +675,23 @@ class PlainMessageTest(unittest.TestCase):
         level, _ = run("Hi,\n> Asaf Bertizlioğlu wrote:\nNo.")
         self.assertEqual(level, "red")
 
+    def test_aveline_patch_gets_note_not_red(self):
+        items = [lore_item("[PATCH] hwmon: (coretemp) Fix Y", "Aveline Noir",
+                           "2026-11-16T08:00:00Z",
+                           "diff --git a/drivers/hwmon/coretemp.c b/drivers/hwmon/coretemp.c\n+x")]
+        g = sentinel.build_lore_groups(items)[0]
+        self.assertEqual(sentinel.lore_relevance(g), "yellow")
+        text = sentinel.compose_lore_message(g)["text"]
+        self.assertIn("Ortak maintainer Aveline'in yaması; senin onayın/incelemen beklenebilir.",
+                      text)
+        self.assertNotIn("🔴", text)
+        pw = {"name": "hwmon: (coretemp) Y", "submitter": {"name": "Aveline Noir", "email": "a@b.c"}}
+        self.assertNotEqual(sentinel.patchwork_relevance(pw), "red")
+        self.assertIn("Ortak maintainer Aveline", " ".join(
+            sentinel._patchwork_sentences("yellow", "s", pw)))
+        self.assertTrue(sentinel.is_co_maintainer("x", "jm5905938@gmail.com"))
+        self.assertFalse(sentinel.is_co_maintainer("Guenter Roeck"))
+
     def test_split_mail_headers(self):
         h, body = sentinel.split_mail_headers("From: A <a@b.c>\nTo: x@y.z\nBody line\nCc: later")
         self.assertEqual(h["to"], "x@y.z")
