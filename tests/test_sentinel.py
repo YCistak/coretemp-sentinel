@@ -500,9 +500,16 @@ class PlainMessageTest(unittest.TestCase):
         self.assertNotIn("Orijinal (İngilizce)", text)
         self.assertTrue(text.rstrip().endswith("https://lore/x"))
 
-    def test_yellow_when_title_has_coretemp(self):
+    def test_title_only_coretemp_without_diff_is_white(self):
+        items = [lore_item("Re: [PATCH] hwmon: (coretemp) Fix X", "Biri",
+                           "2026-11-16T08:00:00Z", "Is that a real problem?")]
+        group = sentinel.build_lore_groups(items)[0]
+        self.assertEqual(sentinel.lore_relevance(group), "white")
+
+    def test_yellow_when_patch_with_diff_has_coretemp(self):
         items = [lore_item("[PATCH] hwmon: (coretemp) Fix X", "Biri", "2026-11-16T08:00:00Z",
-                           "Fixes a thing.")]
+                           "Fixes a thing.\n---\ndiff --git a/drivers/hwmon/coretemp.c "
+                           "b/drivers/hwmon/coretemp.c\n+x")]
         group = sentinel.build_lore_groups(items)[0]
         self.assertEqual(sentinel.lore_relevance(group), "yellow")
         text = sentinel.compose_lore_message(group)["text"]
@@ -516,6 +523,47 @@ class PlainMessageTest(unittest.TestCase):
         items = [lore_item("[PATCH] hwmon: tweak", "Biri", "2026-11-16T08:00:00Z", diff)]
         group = sentinel.build_lore_groups(items)[0]
         self.assertEqual(sentinel.lore_relevance(group), "yellow")
+
+    MAINT_DIFF = ("Subject\n---\n MAINTAINERS | 2 +-\n"
+                  "diff --git a/MAINTAINERS b/MAINTAINERS\n--- a/MAINTAINERS\n+++ b/MAINTAINERS\n"
+                  "@@ -1,3 +1,3 @@ CORETEMP HARDWARE MONITORING DRIVER\n"
+                  " CORETEMP HARDWARE MONITORING DRIVER\n"
+                  "-R:\tAsaf <asaf@example.com>\n+M:\tAveline Noir <jm5905938@gmail.com>\n"
+                  " F:\tdrivers/hwmon/coretemp.c\n")
+
+    def test_maintainers_only_patch_is_not_yellow(self):
+        items = [lore_item("[PATCH] MAINTAINERS: Update coretemp entry", "Biri",
+                           "2026-11-16T08:00:00Z", self.MAINT_DIFF.replace("Asaf", "X").replace("asaf@", "x@"))]
+        group = sentinel.build_lore_groups(items)[0]
+        self.assertEqual(sentinel.lore_relevance(group), "maintainers")
+        text = sentinel.compose_lore_message(group)["text"]
+        self.assertIn("📋 MAINTAINERS değişikliği (coretemp girişi)", text.split("\n")[0])
+        self.assertNotIn("coretemp.c'yi değiştiren", text)
+        self.assertIn("MAINTAINERS'ta coretemp girişi", text)
+
+    def test_maintainers_other_section_not_flagged(self):
+        d = ("diff --git a/MAINTAINERS b/MAINTAINERS\n@@ -1 +1 @@ NCT6775 DRIVER\n"
+             "-M:\ta\n+M:\tb\n")
+        self.assertFalse(sentinel.touches_maintainers_coretemp(d))
+        self.assertFalse(sentinel.touches_maintainers_coretemp(
+            "diff --git a/drivers/hwmon/coretemp.c b/x\n+coretemp"))
+
+    def test_coretemp_c_plus_maintainers_is_yellow(self):
+        body = self.MAINT_DIFF + "diff --git a/drivers/hwmon/coretemp.c b/drivers/hwmon/coretemp.c\n+x"
+        items = [lore_item("[PATCH] hwmon: (coretemp) X", "Biri", "2026-11-16T08:00:00Z",
+                           body.replace("Asaf", "X").replace("asaf@", "x@"))]
+        self.assertEqual(sentinel.lore_relevance(sentinel.build_lore_groups(items)[0]), "yellow")
+
+    def test_patchwork_maintainers_levels(self):
+        base = {"submitter": {"name": "X", "email": "x@y.z"}}
+        self.assertEqual(sentinel.patchwork_relevance(
+            dict(base, name="[PATCH] MAINTAINERS: coretemp: update", diff=None)), "maintainers")
+        self.assertEqual(sentinel.patchwork_relevance(
+            dict(base, name="hwmon: tweak", diff=self.MAINT_DIFF.replace("Asaf", "X").replace("asaf@", "x@"))),
+            "maintainers")
+        # diff var ve coretemp.c'ye dokunmuyorsa, baslikta coretemp olsa da beyaz
+        self.assertEqual(sentinel.patchwork_relevance(
+            dict(base, name="hwmon: (coretemp) foo", diff="diff --git a/x.c b/x.c\n+1")), "white")
 
     def test_git_pull_fixture_touches_coretemp(self):
         import email
@@ -602,7 +650,7 @@ class PlainMessageTest(unittest.TestCase):
         self.assertEqual(sentinel.next_version([]), 2)
 
     def test_english_excerpt_is_short_and_labelled(self):
-        long = "word " * 200
+        long = "word " * 200 + "\ndiff --git a/drivers/hwmon/coretemp.c b/drivers/hwmon/coretemp.c\n"
         items = [lore_item("[PATCH] hwmon: (coretemp) X", "Biri", "2026-11-16T08:00:00Z", long)]
         text = sentinel.compose_lore_message(sentinel.build_lore_groups(items)[0])["text"]
         part = text.split("Orijinal (İngilizce):\n<i>")[1].split("</i>")[0]

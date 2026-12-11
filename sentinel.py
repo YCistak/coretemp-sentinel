@@ -467,6 +467,7 @@ VERDICTS = {
     "yellow": "🟡 coretemp.c'yi değiştiren bir yama — incele ve test et",
     "yellow_pull": "🟡 coretemp yaması içeren bir GIT PULL",
     "white": "⚪ Bilgi: coretemp sadece geçerken anılıyor",
+    "maintainers": "📋 MAINTAINERS değişikliği (coretemp girişi)",
 }
 
 _RE_COREMAIN_DIFF = re.compile(
@@ -485,6 +486,8 @@ _RE_QUESTION = re.compile(
 TODO_REVIEW = ("İncele ve test et: Claude'a yamayı Türkçe açıklat, canli-test.sh ile dene; "
                "anladıysan Reviewed-by + Tested-by cevabı hazırlat. Maintainer başvurusu "
                "için en değerli iş bu.")
+TODO_MAINTAINERS = ("Göz at: MAINTAINERS'ta coretemp girişi değişiyor; diff'teki M:/R: satırlarında "
+                    "adın ve adresin doğru mu bak. Kod değişmiyor, test gerekmiyor.")
 TODO_GLANCE = "Göz at: coretemp'i etkiliyorsa yorum yapılabilir; etkilemiyorsa geç."
 TODO_BUG = ("Senin işlemcinde (i7-14700F) yeniden üretilebilir mi bak; üretilirse yama "
             "fırsatı.")
@@ -514,6 +517,26 @@ def touches_coretemp_diff(text):
     text = text or ""
     return bool(_RE_COREMAIN_DIFF.search(text) or _RE_DIFFSTAT_CORETEMP.search(text)
                 or _RE_SHORTLOG_CORETEMP.search(text))
+
+
+_RE_DIFF_FILE = re.compile(r"(?m)^diff --git a/(\S+)")
+
+
+def touches_maintainers_coretemp(text):
+    """Diff MAINTAINERS dosyasının coretemp girişine dokunuyor mu?
+
+    MAINTAINERS'a ait diff bölümünde (diff --git a/MAINTAINERS ... bir sonraki dosyaya
+    kadar) "coretemp" geçiyorsa (giriş başlığı, F: satırı, M:/R: bağlamı) True.
+    """
+    text = text or ""
+    marks = list(_RE_DIFF_FILE.finditer(text))
+    for i, m in enumerate(marks):
+        if m.group(1) != "MAINTAINERS":
+            continue
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        if "coretemp" in text[m.start():end].lower():
+            return True
+    return False
 
 
 def is_git_pull(title):
@@ -554,15 +577,17 @@ def _english_excerpt(summary):
 
 
 def lore_relevance(group):
-    """kırmızı: sahibin yaması/adı; sarı: başlıkta coretemp ya da coretemp.c diff'i; beyaz: geçerken."""
+    """kırmızı: sahibin yaması/adı; sarı: coretemp.c'ye dokunan diff/diffstat/shortlog;
+    maintainers: MAINTAINERS'ın coretemp girişi; beyaz: geçerken (konu coretemp olsa bile)."""
     items = group.get("items", [])
     blob = [group.get("title", "")] + list(group.get("authors", []))
     blob += [i.get("title", "") + " " + i.get("summary", "") for i in items]
     if is_mine(*blob):
         return "red"
-    if any("coretemp" in i.get("title", "").lower() for i in items) \
-            or any(touches_coretemp_diff(i.get("summary", "")) for i in items):
+    if any(touches_coretemp_diff(i.get("summary", "")) for i in items):
         return "yellow"
+    if any(touches_maintainers_coretemp(i.get("summary", "")) for i in items):
+        return "maintainers"
     return "white"
 
 
@@ -670,6 +695,8 @@ def explain_lore_group(group, level):
 
     if level == "white":
         todo = TODO_GLANCE
+    elif level == "maintainers":
+        todo = TODO_MAINTAINERS
     elif level == "red":
         if "changes" in kinds:
             nxt = next_version(i.get("title", "") for i in items)
@@ -874,9 +901,18 @@ def patchwork_relevance(patch):
     sub = patch.get("submitter") or {}
     if is_mine(sub.get("name"), sub.get("email"), patch.get("name")):
         return "red"
-    if "coretemp" in (patch.get("name") or "").lower() \
-            or touches_coretemp_diff(patch.get("diff") or ""):
+    diff = patch.get("diff")
+    if touches_coretemp_diff(diff or ""):
         return "yellow"
+    if touches_maintainers_coretemp(diff or ""):
+        return "maintainers"
+    if not diff:
+        # Patchwork liste uc noktasi diff dondurmez; yalnizca baslik bilinir.
+        name = (patch.get("name") or "").strip()
+        if re.match(r"(?:\[[^\]]*\]\s*)?MAINTAINERS\b", name) and "coretemp" in name.lower():
+            return "maintainers"
+        if "coretemp" in name.lower():
+            return "yellow"
     return "white"
 
 
@@ -884,6 +920,8 @@ def _patchwork_todo(level, todo):
     """Başkasının yamasında (sarı/beyaz) inceleme-test yönlendirmesi; kırmızıda eski metin."""
     if level == "yellow":
         return TODO_REVIEW
+    if level == "maintainers":
+        return TODO_MAINTAINERS
     if level == "white":
         return TODO_GLANCE
     return todo
@@ -893,6 +931,8 @@ def _patchwork_sentences(level, sentence):
     cümleler = [sentence]
     if level == "red":
         cümleler.append("Bu senin gönderdiğin yama.")
+    elif level == "maintainers":
+        cümleler.append("Yama yalnızca MAINTAINERS dosyasındaki coretemp girişini değiştiriyor.")
     elif level == "white":
         cümleler.append("Yama coretemp.c'ye dokunmuyor, yalnızca aramaya takıldı.")
     return cümleler
