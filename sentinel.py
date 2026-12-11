@@ -405,7 +405,23 @@ EXPLANATIONS = {
     ),
 }
 
-_RE_APPLIED = re.compile(r"\bapplied\.", re.I)
+# "Applied." / "Applied, thanks" yalnizca satir basinda; "cannot be applied." eslesmez.
+_RE_APPLIED = re.compile(r"(?mi)^[ \t]*(?:sure,[ \t]*why not\.[ \t]+)?applied(?:[.,!]|[ \t]*$)")
+# Yamayi alma yetkisi olan hwmon maintainer'i (ad ve e-posta ipuclari, kucuk harf).
+HWMON_MAINTAINERS = ["guenter roeck", "linux@roeck-us.net"]
+
+
+def unquoted(body):
+    """Gövdeden alıntı satırlarını (> ile başlayanlar) çıkarır."""
+    return "\n".join(l for l in (body or "").splitlines()
+                     if not l.lstrip().startswith((">", "&gt;")))
+
+
+def is_hwmon_maintainer(*texts):
+    blob = " ".join(t for t in texts if t).lower()
+    return any(h in blob for h in HWMON_MAINTAINERS)
+
+
 _RE_REVIEW = re.compile(r"(?mi)^\s*(reviewed-by|acked-by|tested-by)\s*:")
 _RE_CHANGES = re.compile(
     r"\b(?:nack|nak)\b|please fix|changes requested|v2 requested|"
@@ -419,7 +435,7 @@ _RE_SENTENCE = re.compile(r"[^.!?]+[.!?]")
 
 def classify_lore(title, body):
     title = title or ""
-    body = body or ""
+    body = unquoted(body)
     if _RE_APPLIED.search(body):
         return "lore_applied"
     if _RE_REVIEW.search(body):
@@ -595,10 +611,12 @@ def _lore_events(items):
     """Thread'deki olayları (ad, ayrıntı) olarak sırayla çıkarır."""
     events = []
     for item in sorted(items, key=lambda i: i.get("updated") or ""):
-        body = item.get("summary", "")
+        full = item.get("summary", "")
+        body = unquoted(full)
         author = item.get("author", "") or "Biri"
         if _RE_APPLIED.search(body):
-            events.append(("applied", author))
+            events.append(("applied" if is_hwmon_maintainer(author) else "applied_other",
+                           author))
         if "sashiko" in author.lower() or re.search(r"\bbot\b", author.lower()):
             events.append(("bot_ok" if _RE_NO_ISSUES.search(body) else "bot", author))
         if _RE_TAGS.search(body):
@@ -663,6 +681,8 @@ def explain_lore_group(group, level):
     texts = {
         "applied": lambda a: (f"{esc(a)} yamayı kabul etti (Applied): yani yama çekirdeğe "
                               "girecek."),
+        "applied_other": lambda a: (f"Birisi ({esc(a)}) \"Applied\" yazdı; yazan hwmon "
+                                    "maintainer'ı olmadığı için yamanın kabul edildiği kesin değil."),
         "bot_ok": lambda a: (f"Otomatik yapay zekâ incelemesi ({esc(a)}) yamada sorun "
                              "bulmadı."),
         "bot": lambda a: f"Otomatik yapay zekâ incelemesi ({esc(a)}) yamaya bir not bıraktı.",

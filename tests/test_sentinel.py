@@ -707,6 +707,43 @@ class PlainMessageTest(unittest.TestCase):
         self.assertNotIn("Reviewed-by", text)
 
 
+class AppliedRegexTest(unittest.TestCase):
+    def kind(self, body, title="Re: [PATCH] hwmon: (coretemp) X"):
+        return sentinel.classify_lore(title, body)
+
+    def test_applied_variants_match(self):
+        for body in ["Applied.", "Applied, thanks", "Applied!", "Applied",
+                     "Sure, why not. Applied.", "Hi,\n\nApplied.\n\nThanks,\nGuenter"]:
+            with self.subTest(body=body):
+                self.assertEqual(self.kind(body), "lore_applied")
+
+    def test_applied_false_positives_do_not_match(self):
+        for body in ["This cannot be applied.", "The patch cannot be applied. Please rebase.",
+                     "> Applied.\n> thanks", "On Mon, X wrote:\n> Applied.\nLooks wrong.",
+                     "I applied. the fix locally"]:
+            with self.subTest(body=body):
+                self.assertNotEqual(self.kind(body), "lore_applied")
+
+    def test_quoted_changes_and_review_ignored(self):
+        self.assertEqual(self.kind("> NACK, wrong\nLooks fine to me."), "lore_reply")
+        self.assertEqual(self.kind("> Reviewed-by: A <a@b.c>\nthanks"), "lore_reply")
+        self.assertEqual(self.kind("NACK, wrong"), "lore_changes")
+
+    def test_applied_by_maintainer_vs_other(self):
+        def msg(author, body):
+            items = [lore_item("[PATCH] hwmon: (coretemp) X", "Biri", "2026-11-16T08:00:00Z",
+                               "diff --git a/drivers/hwmon/coretemp.c b/x"),
+                     lore_item("Re: [PATCH] hwmon: (coretemp) X", author, "2026-11-16T09:00:00Z", body)]
+            return sentinel.compose_lore_message(sentinel.build_lore_groups(items)[0])["text"]
+        t = msg("Guenter Roeck", "Applied.")
+        self.assertIn("yamayı kabul etti (Applied)", t)
+        t = msg("Random Person", "Applied.")
+        self.assertNotIn("kabul etti", t)
+        self.assertIn("Birisi (Random Person)", t)
+        t = msg("Random Person", "> Applied.\nNo, wrong.")
+        self.assertNotIn("Applied", t.split("Ne oldu?")[1].split("Ne yapmalısın")[0])
+
+
 class ReviewTodoTest(unittest.TestCase):
     def test_patchwork_todo_by_level(self):
         self.assertEqual(sentinel._patchwork_todo("yellow", "x"), sentinel.TODO_REVIEW)
