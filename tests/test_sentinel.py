@@ -306,12 +306,45 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(sent, 1)
         self.assertTrue(sentinel.is_seen(self.conn, "1", "patchwork"))
 
-    def test_dropped_over_limit_are_marked(self):
+    def test_over_limit_deferred_not_marked_and_sent_next_run(self):
         cfg = make_config(max_messages=1)
-        with mock.patch.object(sentinel, "send_telegram", return_value=True):
+        with mock.patch.object(sentinel, "send_telegram", return_value=True) as tg:
             sentinel.dispatch(self.conn, cfg, [self.msg(1), self.msg(2)], False)
-        self.assertTrue(sentinel.is_seen(self.conn, "1", "patchwork"))
+        # yeni tarihli (2) gider, 1 ertelenir ve isaretlenmez
         self.assertTrue(sentinel.is_seen(self.conn, "2", "patchwork"))
+        self.assertFalse(sentinel.is_seen(self.conn, "1", "patchwork"))
+        self.assertIn("1 kayıt sonraki koşuya ertelendi", tg.call_args_list[-1][0][2])
+        # sonraki kosuda yalniz kalan gelir ve gider: birikme yok
+        with mock.patch.object(sentinel, "send_telegram", return_value=True):
+            sent = sentinel.dispatch(self.conn, cfg, [self.msg(1)], False)
+        self.assertEqual(sent, 1)
+        self.assertTrue(sentinel.is_seen(self.conn, "1", "patchwork"))
+
+    def test_priority_order_level_then_date(self):
+        def m(i, level, date):
+            d = self.msg(i)
+            d.update(level=level, date=date, text=f"m{i}")
+            return d
+        msgs = [m(1, "white", "2026-12-09"), m(2, "yellow", "2026-12-08"),
+                m(3, "red", "2026-12-01"), m(4, "maintainers", "2026-12-07"),
+                m(5, "yellow", "2026-12-09"), m(6, "own", "2026-12-10")]
+        sent_texts = []
+        cfg = make_config(max_messages=5)
+        with mock.patch.object(sentinel, "send_telegram",
+                               side_effect=lambda t, c, text: sent_texts.append(text) or True):
+            sentinel.dispatch(self.conn, cfg, msgs, False)
+        self.assertEqual(sent_texts[:5], ["m3", "m4", "m5", "m2", "m1"])
+        self.assertIn("1 kayıt sonraki koşuya ertelendi", sent_texts[5])
+        self.assertFalse(sentinel.is_seen(self.conn, "6", "patchwork"))
+
+    def test_red_never_deferred_by_old_white(self):
+        cfg = make_config(max_messages=1)
+        red = self.msg(1); red.update(level="red", date="2026-01-01")
+        white = self.msg(2); white.update(level="white", date="2026-12-01")
+        with mock.patch.object(sentinel, "send_telegram", return_value=True):
+            sentinel.dispatch(self.conn, cfg, [white, red], False)
+        self.assertTrue(sentinel.is_seen(self.conn, "1", "patchwork"))
+        self.assertFalse(sentinel.is_seen(self.conn, "2", "patchwork"))
 
 
 def atom(entries):

@@ -838,14 +838,29 @@ def apply_marks(conn, msg):
         mark_seen(conn, item_id, source, title, state)
 
 
+# Gönderim önceliği: küçük sayı önce gider (kırmızı > MAINTAINERS > sarı > beyaz > kendi mesajın).
+LEVEL_PRIORITY = {"red": 0, "maintainers": 1, "yellow": 2, "white": 3, "own": 4}
+
+
+def message_sort_key(msg):
+    """Önce seviye, sonra tarih (yeni önce). Seviyesi bilinmeyen mesaj sarı sayılır."""
+    return (LEVEL_PRIORITY.get(msg.get("level"), LEVEL_PRIORITY["yellow"]),
+            _neg_date(msg.get("date") or ""))
+
+
+def _neg_date(date):
+    # Tarih metnini ters sıralamak için karakterleri tersine çevir (ISO biçimi sözlük sıralı).
+    return tuple(-ord(c) for c in date)
+
+
 def dispatch(conn, config, messages, is_baseline):
     """Bildirimleri gonderir; tek kosuda en fazla max_messages mesaj.
 
-    messages: [{"source","id","date","text","marks"}] — en yeni once gonderilir,
-    limiti asanlar icin tek satir "N kayit daha var" notu dusulur.
-    Seen isareti ("marks") yalnizca mesaj BASARIYLA gidince islenir; gonderilemeyen
-    kayit sonraki kosuda tekrar denenir. Limiti asan (filtrelenen) kayitlar ve
-    baseline kosusu kayitlari ise hemen isaretlenir.
+    Siralama: once seviye (kirmizi > MAINTAINERS > sari > beyaz > kendi mesajin), sonra
+    tarih (yeni once). Seen isareti ("marks") yalnizca mesaj BASARIYLA gidince islenir;
+    gonderilemeyen kayit sonraki kosuda tekrar denenir. Limiti asan kayitlar ISARETLENMEZ:
+    sonraki kosuda yeniden gelir ("ertelendi" notu). Baseline kosusu kayitlari hemen
+    isaretlenir.
     """
     if is_baseline or not messages:
         for msg in messages:
@@ -853,8 +868,8 @@ def dispatch(conn, config, messages, is_baseline):
         return 0
 
     max_messages = int(resolve_setting(config, "max_messages"))
-    ordered = sorted(messages, key=lambda m: m.get("date") or "", reverse=True)
-    to_send, dropped = ordered[:max_messages], ordered[max_messages:]
+    ordered = sorted(messages, key=message_sort_key)
+    to_send, deferred = ordered[:max_messages], ordered[max_messages:]
 
     sent = 0
     for msg in to_send:
@@ -871,10 +886,9 @@ def dispatch(conn, config, messages, is_baseline):
             print(f"[uyari] {msg['source']} mesaji gonderilemedi, sonraki kosuda tekrar denenecek.",
                   file=sys.stderr)
 
-    for msg in dropped:
-        apply_marks(conn, msg)
-    if dropped:
-        note = f"ℹ️ <b>{len(dropped)} kayıt daha var</b> (bir sonraki koşuda gönderilmeyecek, filtrelendi)."
+    if deferred:
+        note = (f"ℹ️ <b>{len(deferred)} kayıt sonraki koşuya ertelendi</b> "
+                "(tek koşuda en çok bu kadar mesaj gider; kalanlar kaybolmaz).")
         if config.get("dry_run"):
             print(f"\n--- DRY_RUN not ---\n{note}")
         else:
@@ -1007,6 +1021,7 @@ def check_patchwork(conn, config, is_baseline, messages):
             sentence, todo = explain_patchwork_state(p_state, is_new=True)
             messages.append({
                 "source": "patchwork",
+                "level": level,
                 "id": p_id,
                 "date": patch.get("date") or "",
                 "marks": [(p_id, "patchwork", title, p_state)],
@@ -1026,6 +1041,7 @@ def check_patchwork(conn, config, is_baseline, messages):
                          f"{html.escape(STATE_TR.get(p_state, p_state))})")
             messages.append({
                 "source": "patchwork",
+                "level": level,
                 "id": p_id,
                 "date": patch.get("date") or "",
                 "marks": [(p_id, "patchwork", title, p_state)],
@@ -1125,6 +1141,7 @@ def compose_stable_message(group):
                           verdict=verdict)
     return {
         "source": "lore",
+        "level": "yellow",
         "id": group["key"],
         "date": group["date"],
         "text": text,
@@ -1209,6 +1226,7 @@ def compose_lore_message(group):
                           original=original, verdict=verdict)
     return {
         "source": "lore",
+        "level": level,
         "id": group["key"],
         "date": group["date"],
         "text": text,
@@ -1340,6 +1358,7 @@ def check_bugzilla(conn, config, is_baseline, messages):
                 what.append("Kayıtta senin adın ya da e-postan geçiyor.")
             messages.append({
                 "source": "bugzilla",
+                "level": level,
                 "id": b_id,
                 "date": bug.get("last_change_time") or "",
                 "marks": [(b_id, "bugzilla", summary_raw, status)],
@@ -1482,6 +1501,7 @@ def check_git_commits(conn, config, is_baseline, messages):
                 todo = GIT_TODO_RED if level == "red" else GIT_TODO
                 messages.append({
                     "source": "git",
+                    "level": level,
                     "id": cid,
                     "date": item["updated"],
                     "marks": [(cid, "git", title_raw, None)],
