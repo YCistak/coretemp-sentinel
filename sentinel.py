@@ -516,6 +516,51 @@ def is_mine(*texts):
     return any(e in blob for e in MY_EMAILS) or any(h in blob for h in MY_NAME_HINTS)
 
 
+_HEADER_NAMES = ("from", "to", "cc", "bcc", "reply-to", "sender", "subject", "date",
+                 "message-id", "in-reply-to", "references", "mime-version", "content-type",
+                 "list-id", "x-mailing-list")
+_RE_HEADER = re.compile(r"^([A-Za-z][A-Za-z0-9-]*)\s*:\s*(.*)$")
+_RE_CC_LINE = re.compile(r"^\s*(?:cc|bcc)\s*:\s*(.*)$", re.I)
+
+
+def split_mail_headers(text):
+    """Atom içeriğinin başındaki posta başlıklarını gövdeden ayırır: (başlıklar, gövde).
+
+    Başlık bloğu, bilinen başlık adlarıyla başlayan satırlardan (ve virgülle biten bir
+    To/Cc satırının devam satırlarından) oluşur; ilk başka satırda gövde başlar.
+    Başlık yoksa ({} , metin) döner. Başlıklar küçük harf anahtarlı sözlüktür.
+    """
+    lines = (text or "").splitlines()
+    headers, current, i = {}, None, 0
+    while i < len(lines):
+        line = lines[i].strip()
+        m = _RE_HEADER.match(line)
+        if m and m.group(1).lower() in _HEADER_NAMES:
+            current = m.group(1).lower()
+            headers[current] = (headers.get(current, "") + " " + m.group(2)).strip()
+        elif current in ("to", "cc", "bcc") and line and headers[current].endswith(","):
+            headers[current] += " " + line
+        else:
+            break
+        i += 1
+    return headers, "\n".join(lines[i:])
+
+
+def mail_mentions(item):
+    """(doğrudan, cc) — sahibin adı/adresi bu mailde nerede geçiyor?
+
+    doğrudan: To başlığında ya da gövde/konu satırlarında (alıntılar dahil).
+    cc: yalnızca Cc başlığında ya da gövdedeki "Cc:" satırlarında.
+    Yazar (From) sayılmaz; yazar kontrolü ayrıdır.
+    """
+    headers, body = split_mail_headers(item.get("summary", ""))
+    cc_lines = [m.group(1) for m in map(_RE_CC_LINE.match, body.splitlines()) if m]
+    body = "\n".join(l for l in body.splitlines() if not _RE_CC_LINE.match(l))
+    direct = is_mine(headers.get("to", ""), item.get("title", ""), body)
+    cc = is_mine(headers.get("cc", ""), headers.get("bcc", ""), *cc_lines)
+    return direct, cc
+
+
 def coretemp_shortlog_lines(text):
     """GIT PULL gövdesindeki "hwmon: (coretemp) ..." shortlog satırları."""
     lines = []
@@ -602,9 +647,7 @@ def lore_relevance(group):
         return "own"          # thread'deki tüm mailleri sahip yazdı: kırmızı alarm yok
     if mine:
         return "red"          # sahibin maili var ve başkaları cevap yazmış
-    blob = [group.get("title", "")] + list(group.get("authors", []))
-    blob += [i.get("title", "") + " " + i.get("summary", "") for i in items]
-    if is_mine(*blob):
+    if is_mine(group.get("title", "")) or any(mail_mentions(i)[0] for i in items):
         return "red"
     if any(touches_coretemp_diff(i.get("summary", "")) for i in items):
         return "yellow"
@@ -710,14 +753,21 @@ def explain_lore_group(group, level):
                  "bulmadı.")
         sentences = [combo] + [texts[k](a) for k, a in events if k not in ("applied", "bot_ok")]
 
-    reason = None
+    reasons = []
     if level == "white":
-        reason = ("Bu yazışma yalnızca içinde \"coretemp\" kelimesi geçtiği için listeye "
-                  "düştü; coretemp.c'ye dokunmuyor.")
+        reasons.append("Bu yazışma yalnızca içinde \"coretemp\" kelimesi geçtiği için listeye "
+                       "düştü; coretemp.c'ye dokunmuyor.")
     elif level == "red":
-        reason = "Yazışmada senin adın ya da e-postan geçiyor."
-    keep = 3 - 1 - (1 if reason else 0)
-    sentences = [intro] + sentences[:keep] + ([reason] if reason else [])
+        if any(is_mine(i.get("author", "")) for i in items):
+            reasons.append("Senin gönderdiğin yazışmaya cevap geldi.")
+        else:
+            reasons.append("Yazışmada adın geçiyor; coretemp maintainer'ı olarak sana "
+                           "yöneltilmiş olabilir.")
+    if level != "red" and any(mail_mentions(i)[1] for i in items):
+        reasons.append("Sana Cc'lendi.")
+    reasons = reasons[:2]
+    keep = max(0, 3 - 1 - len(reasons))
+    sentences = [intro] + sentences[:keep] + reasons
 
     if level == "white":
         todo = TODO_GLANCE

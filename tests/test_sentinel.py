@@ -640,8 +640,7 @@ class PlainMessageTest(unittest.TestCase):
         self.assertIn("🔴", sentinel.compose_lore_message(group)["text"].split("\n")[0])
 
     def test_red_for_my_email_and_name(self):
-        for who, body in [("Biri", "Cc: Asaf <ycistak@gmail.com>\ncoretemp"),
-                          ("Biri", "Tested-by: A <asafbertizlioglu@gmail.com>")]:
+        for who, body in [("Biri", "Tested-by: A <asafbertizlioglu@gmail.com>")]:
             items = [lore_item("[PATCH] hwmon: foo", who, "2026-11-16T08:00:00Z", body)]
             group = sentinel.build_lore_groups(items)[0]
             with self.subTest(who=who):
@@ -649,6 +648,40 @@ class PlainMessageTest(unittest.TestCase):
                 text = sentinel.compose_lore_message(group)["text"]
                 self.assertIn("🔴 Senin yaman hakkında — bakman lazım", text)
                 self.assertIn("Orijinal (İngilizce)", text)
+
+    def test_mention_vs_cc_split(self):
+        def run(body, title="[PATCH] hwmon: foo"):
+            items = [lore_item(title, "Biri", "2026-11-16T08:00:00Z", body)]
+            g = sentinel.build_lore_groups(items)[0]
+            return sentinel.lore_relevance(g), sentinel.compose_lore_message(g)["text"]
+        # yalniz Cc'de gecmek kirmizi degil
+        level, text = run("From: Biri <b@x.y>\nTo: linux-hwmon@vger.kernel.org\n"
+                          "Cc: Asaf <ycistak@gmail.com>, Y <y@z.w>\ncoretemp\nBody")
+        self.assertEqual(level, "white")
+        self.assertIn("Sana Cc'lendi.", text)
+        self.assertNotIn("🔴", text)
+        # satir devami (virgulle biten Cc)
+        level, _ = run("To: a@b.c\nCc: Y <y@z.w>,\nAsaf <asafbertizlioglu@gmail.com>\nSubject: x\nBody")
+        self.assertEqual(level, "white")
+        # gövdedeki Cc: trailer'i da hafif
+        level, text = run("Fix thing.\nCc: Asaf <ycistak@gmail.com>\nSigned-off-by: B <b@x.y>")
+        self.assertEqual(level, "white")
+        # To'da gecmek dogrudan
+        level, text = run("To: Asaf <ycistak@gmail.com>\nCc: x@y.z\nBody")
+        self.assertEqual(level, "red")
+        self.assertIn("Yazışmada adın geçiyor; coretemp maintainer'ı olarak sana yöneltilmiş "
+                      "olabilir.", text)
+        # govdede (alinti dahil) gecmek dogrudan
+        level, _ = run("Hi,\n> Asaf Bertizlioğlu wrote:\nNo.")
+        self.assertEqual(level, "red")
+
+    def test_split_mail_headers(self):
+        h, body = sentinel.split_mail_headers("From: A <a@b.c>\nTo: x@y.z\nBody line\nCc: later")
+        self.assertEqual(h["to"], "x@y.z")
+        self.assertEqual(body, "Body line\nCc: later")
+        self.assertEqual(sentinel.split_mail_headers("Just body"), ({}, "Just body"))
+        h, _ = sentinel.split_mail_headers("Tested-by: me\nx")
+        self.assertEqual(h, {})
 
     def test_own_message_is_gray_one_liner_not_red(self):
         items = [lore_item("[PATCH] hwmon: (coretemp) foo", "Asaf Nuri Bertizlioğlu",
