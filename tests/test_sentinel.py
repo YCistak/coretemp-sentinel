@@ -908,6 +908,69 @@ class AppliedRegexTest(unittest.TestCase):
         self.assertNotIn("Applied", t.split("Ne oldu?")[1].split("Ne yapmalısın")[0])
 
 
+class ReviewFixesTest(unittest.TestCase):
+    T = "Re: [PATCH] hwmon: (coretemp) Fix TjMax"
+
+    def grp(self, *items):
+        return sentinel.build_lore_groups(list(items))[0]
+
+    def test_reply_quoting_coretemp_diff_stays_yellow(self):
+        body = "On 1/1, Foo wrote:\n> diff --git a/drivers/hwmon/coretemp.c b/x\nApplied."
+        g = self.grp(lore_item(self.T, "Guenter Roeck", "2026-11-16T08:00:00Z", body))
+        self.assertEqual(sentinel.lore_relevance(g), "yellow")
+
+    def test_applied_variants_more(self):
+        for body in ["Applied to hwmon-next.", "Thanks, applied.", "Patch applied.",
+                     "Series applied to hwmon-next."]:
+            self.assertEqual(sentinel.classify_lore(self.T, body), "lore_applied", body)
+        self.assertNotEqual(sentinel.classify_lore(self.T, "It cannot be applied to x."),
+                            "lore_applied")
+
+    def test_maintainers_diff_with_my_m_line_is_maintainers_not_red(self):
+        body = ("diff --git a/MAINTAINERS b/MAINTAINERS\n@@ -1,3 +1,3 @@ CORETEMP HARDWARE MONITORING DRIVER\n"
+                " M:\tAsaf <ycistak@gmail.com>\n-R:\tX\n+R:\tY\n F:\tdrivers/hwmon/coretemp.c\n")
+        g = self.grp(lore_item("[PATCH] MAINTAINERS: update", "Biri", "2026-11-16T08:00:00Z", body))
+        self.assertEqual(sentinel.lore_relevance(g), "maintainers")
+
+    def test_maintainers_neighbor_entry_not_flagged(self):
+        d = ("diff --git a/MAINTAINERS b/MAINTAINERS\n@@ -1,3 +1,3 @@ F:\tdrivers/hwmon/coretemp.c\n"
+             " COUNTER SUBSYSTEM\n-M:\ta\n+M:\tb\n")
+        self.assertFalse(sentinel.touches_maintainers_coretemp(d))
+
+    def test_co_maintainer_with_to_me_not_red(self):
+        body = ("To: Asaf <ycistak@gmail.com>\nSubject: x\n"
+                "diff --git a/drivers/hwmon/coretemp.c b/drivers/hwmon/coretemp.c\n+x")
+        g = self.grp(lore_item("[PATCH] hwmon: (coretemp) Y", "Aveline Noir",
+                               "2026-11-16T08:00:00Z", body))
+        self.assertEqual(sentinel.lore_relevance(g), "yellow")
+
+    def test_my_review_reply_to_other_patch_not_red(self):
+        g = self.grp(
+            lore_item("[PATCH] hwmon: (coretemp) Y", "Aveline Noir", "2026-11-16T08:00:00Z",
+                      "diff --git a/drivers/hwmon/coretemp.c b/x"),
+            lore_item("Re: [PATCH] hwmon: (coretemp) Y", "Asaf Bertizlioğlu",
+                      "2026-11-16T09:00:00Z", "Reviewed-by: Asaf <ycistak@gmail.com>"))
+        self.assertNotEqual(sentinel.lore_relevance(g), "red")
+
+    def test_cc_continuation_without_comma(self):
+        item = {"title": "t", "author": "B", "summary":
+                "Cc: a@b.c, Asaf Bertizlioglu\n<asafbertizlioglu@gmail.com>, x@y.z\nBody"}
+        self.assertEqual(sentinel.mail_mentions(item), (False, True))
+        item["summary"] = "X-Mailer: foo\nTo: a@b.c\nCc: Asaf <ycistak@gmail.com>\nBody"
+        self.assertEqual(sentinel.mail_mentions(item), (False, True))
+
+    def test_dedupe_raises_level_to_highest(self):
+        lore = {"source": "lore", "level": "white", "mids": ["a"], "marks": []}
+        pw = {"source": "patchwork", "level": "red", "is_new": True, "mids": ["a"], "marks": []}
+        out = sentinel.dedupe_messages([pw, lore])
+        self.assertEqual(out[0]["level"], "red")
+
+    def test_empty_date_sorts_last(self):
+        a = {"level": "yellow", "date": ""}
+        b = {"level": "yellow", "date": "2020-01-01"}
+        self.assertEqual(sorted([a, b], key=sentinel.message_sort_key), [b, a])
+
+
 class ReviewTodoTest(unittest.TestCase):
     def test_todo_texts_have_no_application_wording(self):
         for t in (sentinel.TODO_REVIEW, sentinel.TODO_GLANCE, sentinel.TODO_MAINTAINERS):
