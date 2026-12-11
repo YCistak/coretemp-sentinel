@@ -276,7 +276,9 @@ class PatchworkTest(unittest.TestCase):
         mine2["submitter"] = {"name": "Asaf", "email": "asafbertizlioglu@gmail.com"}
         _, msgs = self.run_check({"asafbertizlioglu": [mine, mine2]})
         self.assertEqual([m["id"] for m in msgs], ["22"])
-        self.assertIn("🔴", msgs[0]["text"])
+        self.assertEqual(msgs[0]["level"], "own")
+        self.assertIn("Kendi mesajın yayında görüldü", msgs[0]["text"])
+        self.assertNotIn("🔴", msgs[0]["text"])
 
     def test_state_change_still_reported(self):
         self.run_check({"q=coretemp": [patch_json(1)]})
@@ -638,8 +640,7 @@ class PlainMessageTest(unittest.TestCase):
         self.assertIn("🔴", sentinel.compose_lore_message(group)["text"].split("\n")[0])
 
     def test_red_for_my_email_and_name(self):
-        for who, body in [("Asaf Nuri Bertizlioğlu", "x coretemp"),
-                          ("Biri", "Cc: Asaf <ycistak@gmail.com>\ncoretemp"),
+        for who, body in [("Biri", "Cc: Asaf <ycistak@gmail.com>\ncoretemp"),
                           ("Biri", "Tested-by: A <asafbertizlioglu@gmail.com>")]:
             items = [lore_item("[PATCH] hwmon: foo", who, "2026-11-16T08:00:00Z", body)]
             group = sentinel.build_lore_groups(items)[0]
@@ -648,6 +649,26 @@ class PlainMessageTest(unittest.TestCase):
                 text = sentinel.compose_lore_message(group)["text"]
                 self.assertIn("🔴 Senin yaman hakkında — bakman lazım", text)
                 self.assertIn("Orijinal (İngilizce)", text)
+
+    def test_own_message_is_gray_one_liner_not_red(self):
+        items = [lore_item("[PATCH] hwmon: (coretemp) foo", "Asaf Nuri Bertizlioğlu",
+                           "2026-11-16T08:00:00Z", "x coretemp", link="https://lore/own/")]
+        group = sentinel.build_lore_groups(items)[0]
+        self.assertEqual(sentinel.lore_relevance(group), "own")
+        msg = sentinel.compose_lore_message(group)
+        self.assertEqual(msg["level"], "own")
+        self.assertNotIn("🔴", msg["text"])
+        self.assertIn("Kendi mesajın yayında görüldü", msg["text"])
+        self.assertLessEqual(len(msg["text"].splitlines()), 3)
+        self.assertEqual(msg["marks"][0][0], items[0]["id"])
+
+    def test_reply_to_my_patch_stays_red(self):
+        items = [lore_item("[PATCH] hwmon: (coretemp) foo", "Asaf Bertizlioğlu",
+                           "2026-11-16T08:00:00Z", "x"),
+                 lore_item("Re: [PATCH] hwmon: (coretemp) foo", "Biri",
+                           "2026-11-16T09:00:00Z", "Looks wrong.")]
+        group = sentinel.build_lore_groups(items)[0]
+        self.assertEqual(sentinel.lore_relevance(group), "red")
 
     def test_changes_requested_todo(self):
         items = [
@@ -738,6 +759,65 @@ class PlainMessageTest(unittest.TestCase):
         self.assertIn("Ne yapmalısın?", text)
         self.assertIn("Bilgi: birleştirildi.", text)
         self.assertNotIn("Reviewed-by", text)
+
+
+class DedupeTest(unittest.TestCase):
+    def test_patchwork_new_folded_into_lore_same_mid_no_loss(self):
+        conn = sentinel.init_db(":memory:")
+        lore = {"source": "lore", "level": "yellow", "id": "g", "date": "2026-12-01",
+                "text": "L", "mids": ["abc@x"], "marks": [("i1", "lore", "t", None)]}
+        pw = {"source": "patchwork", "level": "yellow", "is_new": True, "id": "7",
+              "date": "2026-12-01", "text": "P", "mids": ["abc@x"],
+              "marks": [("7", "patchwork", "t", "new")]}
+        other = {"source": "patchwork", "level": "yellow", "is_new": True, "id": "8",
+                 "date": "2026-12-01", "text": "Q", "mids": ["zzz@x"],
+                 "marks": [("8", "patchwork", "t", "new")]}
+        state = {"source": "patchwork", "level": "yellow", "id": "9", "date": "2026-12-01",
+                 "text": "S", "mids": ["abc@x"], "marks": [("9", "patchwork", "t", "accepted")]}
+        out = sentinel.dedupe_messages([pw, lore, other, state])
+        self.assertEqual(sorted(m["text"] for m in out), ["L", "Q", "S"])
+        texts = []
+        with mock.patch.object(sentinel, "send_telegram",
+                               side_effect=lambda *a: texts.append(a[2]) or True):
+            sentinel.dispatch(conn, make_config(max_messages=10), [pw, lore, other, state], False)
+        self.assertEqual(len(texts), 3)
+        self.assertTrue(sentinel.is_seen(conn, "7", "patchwork"))   # katlanan da gorulmus
+        self.assertTrue(sentinel.is_seen(conn, "i1", "lore"))
+
+    def test_folded_patchwork_not_marked_when_lore_deferred(self):
+        conn = sentinel.init_db(":memory:")
+        lore = {"source": "lore", "level": "white", "id": "g", "date": "2026-12-01",
+                "text": "L", "mids": ["abc@x"], "marks": [("i1", "lore", "t", None)]}
+        pw = {"source": "patchwork", "level": "yellow", "is_new": True, "id": "7",
+              "date": "2026-12-01", "text": "P", "mids": ["abc@x"],
+              "marks": [("7", "patchwork", "t", "new")]}
+        red = {"source": "git", "level": "red", "id": "r", "date": "2026-12-02", "text": "R",
+               "marks": [("r", "git", "t", None)]}
+        with mock.patch.object(sentinel, "send_telegram", return_value=True):
+            sentinel.dispatch(conn, make_config(max_messages=1), [pw, lore, red], False)
+        self.assertFalse(sentinel.is_seen(conn, "7", "patchwork"))
+        self.assertFalse(sentinel.is_seen(conn, "i1", "lore"))
+
+    def test_patchwork_new_skipped_when_lore_already_saw_mid(self):
+        pt = PatchworkTest("test_url_has_order_and_per_page")
+        pt.setUp()
+        pt.run_check({"q=coretemp": [patch_json(1)]})   # taban cizgisi
+        sentinel.mark_seen(pt.conn, "mid:abc@x", "lore", "t", None)
+        p = patch_json(2)
+        p["msgid"] = "<abc@x>"
+        _, msgs = pt.run_check({"q=coretemp": [p]})
+        self.assertEqual(msgs, [])
+        self.assertTrue(sentinel.is_seen(pt.conn, "2", "patchwork"))
+
+    def test_patchwork_new_marks_mid_so_lore_skips(self):
+        pt = PatchworkTest("test_url_has_order_and_per_page")
+        pt.setUp()
+        pt.run_check({"q=coretemp": [patch_json(1)]})
+        p = patch_json(2)
+        p["msgid"] = "<abc@x>"
+        _, msgs = pt.run_check({"q=coretemp": [p]})
+        self.assertEqual(len(msgs), 1)
+        self.assertIn(("mid:abc@x", "lore", p["name"], None), msgs[0]["marks"])
 
 
 class AppliedRegexTest(unittest.TestCase):

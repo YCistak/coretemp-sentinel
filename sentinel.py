@@ -484,6 +484,7 @@ VERDICTS = {
     "yellow_pull": "🟡 coretemp yaması içeren bir GIT PULL",
     "white": "⚪ Bilgi: coretemp sadece geçerken anılıyor",
     "maintainers": "📋 MAINTAINERS değişikliği (coretemp girişi)",
+    "own": "⚪ Kendi mesajın yayında görüldü",
 }
 
 _RE_COREMAIN_DIFF = re.compile(
@@ -596,6 +597,11 @@ def lore_relevance(group):
     """kırmızı: sahibin yaması/adı; sarı: coretemp.c'ye dokunan diff/diffstat/shortlog;
     maintainers: MAINTAINERS'ın coretemp girişi; beyaz: geçerken (konu coretemp olsa bile)."""
     items = group.get("items", [])
+    mine = [i for i in items if is_mine(i.get("author", ""))]
+    if items and len(mine) == len(items):
+        return "own"          # thread'deki tüm mailleri sahip yazdı: kırmızı alarm yok
+    if mine:
+        return "red"          # sahibin maili var ve başkaları cevap yazmış
     blob = [group.get("title", "")] + list(group.get("authors", []))
     blob += [i.get("title", "") + " " + i.get("summary", "") for i in items]
     if is_mine(*blob):
@@ -853,6 +859,31 @@ def _neg_date(date):
     return tuple(-ord(c) for c in date)
 
 
+def dedupe_messages(messages):
+    """Aynı mail hem Patchwork'te (yeni yama) hem lore'da yeni geldiyse tek bildirim bırakır.
+
+    Patchwork mesajı atılmaz, lore mesajına katlanır: seen kayıtları (marks) lore
+    mesajına eklenir; lore mesajı gönderilince ikisi de görüldü olur, ertelenirse ikisi
+    de sonraki koşuda yine gelir. Hiçbir kayıt işaretsiz kaybolmaz.
+    """
+    lore_by_mid = {}
+    for m in messages:
+        if m.get("source") == "lore":
+            for mid in m.get("mids", []):
+                lore_by_mid.setdefault(mid, m)
+    result = []
+    for m in messages:
+        target = None
+        if m.get("source") == "patchwork" and m.get("is_new"):
+            target = next((lore_by_mid[mid] for mid in m.get("mids", []) if mid in lore_by_mid),
+                          None)
+        if target is None:
+            result.append(m)
+        else:
+            target["marks"] = list(target["marks"]) + list(m["marks"])
+    return result
+
+
 def dispatch(conn, config, messages, is_baseline):
     """Bildirimleri gonderir; tek kosuda en fazla max_messages mesaj.
 
@@ -868,7 +899,7 @@ def dispatch(conn, config, messages, is_baseline):
         return 0
 
     max_messages = int(resolve_setting(config, "max_messages"))
-    ordered = sorted(messages, key=message_sort_key)
+    ordered = sorted(dedupe_messages(messages), key=message_sort_key)
     to_send, deferred = ordered[:max_messages], ordered[max_messages:]
 
     sent = 0
@@ -950,6 +981,11 @@ def patchwork_relevance(patch):
     return "white"
 
 
+def patchwork_mid(patch):
+    """Patchwork'ün msgid alanı ("<...@host>") -> lore'daki Message-ID biçimi."""
+    return (patch.get("msgid") or "").strip().strip("<>").strip() or None
+
+
 def _patchwork_todo(level, todo):
     """Başkasının yamasında (sarı/beyaz) inceleme-test yönlendirmesi; kırmızıda eski metin."""
     if level == "yellow":
@@ -1018,17 +1054,33 @@ def check_patchwork(conn, config, is_baseline, messages):
                 # Yeni sorgunun eski gecmisi: sessizce gorulmus say.
                 mark_seen(conn, p_id, "patchwork", title, p_state)
                 continue
-            sentence, todo = explain_patchwork_state(p_state, is_new=True)
+            mid = patchwork_mid(patch)
+            marks = [(p_id, "patchwork", title, p_state)]
+            if mid:
+                if is_seen(conn, "mid:" + mid, "lore"):
+                    # Ayni mail lore'dan zaten bildirildi: cift bildirim olmasin.
+                    mark_seen(conn, p_id, "patchwork", title, p_state)
+                    continue
+                marks.append(("mid:" + mid, "lore", raw_name, None))
+            if is_mine(submitter_raw, (patch.get("submitter") or {}).get("email")):
+                level = "own"
+                text = (f"<b>{html.escape(VERDICTS['own'])}</b>\n🆕 <i>{title}</i> "
+                        f"(Patchwork)\n🔗 {web_url}")
+            else:
+                sentence, todo = explain_patchwork_state(p_state, is_new=True)
+                text = render_message(
+                    level, [f"🆕 <i>{title}</i>", f"({date_str} · {submitter})"],
+                    _patchwork_sentences(level, sentence),
+                    _patchwork_todo(level, todo), web_url)
             messages.append({
                 "source": "patchwork",
                 "level": level,
+                "is_new": True,
+                "mids": [mid] if mid else [],
                 "id": p_id,
                 "date": patch.get("date") or "",
-                "marks": [(p_id, "patchwork", title, p_state)],
-                "text": render_message(
-                    level, [f"🆕 <i>{title}</i>", f"({date_str} · {submitter})"],
-                    _patchwork_sentences(level, sentence),
-                    _patchwork_todo(level, todo), web_url),
+                "marks": marks,
+                "text": text,
             })
         elif p_state and p_state != old_state:
             # state'i henuz izlenmeyen eski kayitlar (migration sonrasi NULL)
@@ -1145,9 +1197,8 @@ def compose_stable_message(group):
         "id": group["key"],
         "date": group["date"],
         "text": text,
-        "marks": [(i["id"], "lore", i["title"], None) for i in group["items"]]
-                 + [("mid:" + i["mid"], "lore", i["title"], None)
-                    for i in group["items"] if i.get("mid")],
+        "marks": _lore_marks(group["items"]),
+        "mids": _lore_mids(group["items"]),
     }
 
 
@@ -1203,11 +1254,36 @@ def lore_group_kind(group):
     return newest
 
 
+def _lore_marks(items):
+    """Thread maillerinin seen kayıtları; Message-ID anahtarı Patchwork/lore tekilleştirmesi içindir."""
+    return ([(i["id"], "lore", i["title"], None) for i in items]
+            + [("mid:" + i["mid"], "lore", i["title"], None) for i in items if i.get("mid")])
+
+
+def _lore_mids(items):
+    return [i["mid"] for i in items if i.get("mid")]
+
+
+def compose_own_message(group):
+    """Sahibin kendi mesajı yayında göründü: tek satırlık gri not (kırmızı alarm değil)."""
+    subject = html.escape(short(group["title"], 120))
+    extra = f" ({group['count']} mail)" if group["count"] > 1 else ""
+    text = (f"<b>{html.escape(VERDICTS['own'])}</b>\n📧 <i>{subject}</i>{extra}\n"
+            f"🔗 {group['link']}")
+    return {
+        "source": "lore", "level": "own", "id": group["key"], "date": group["date"],
+        "text": text, "marks": _lore_marks(group["items"]),
+        "mids": _lore_mids(group["items"]),
+    }
+
+
 def compose_lore_message(group):
     """Bir thread'in tüm yeni maillerini tek, sade Türkçe bildirim metnine çevirir."""
     if group.get("stable_kind"):
         return compose_stable_message(group)
     level = lore_relevance(group)
+    if level == "own":
+        return compose_own_message(group)
     sentences, todo = explain_lore_group(group, level)
     authors = ", ".join(group["authors"][:3])
     if len(group["authors"]) > 3:
@@ -1230,7 +1306,8 @@ def compose_lore_message(group):
         "id": group["key"],
         "date": group["date"],
         "text": text,
-        "marks": [(i["id"], "lore", i["title"], None) for i in group["items"]],
+        "marks": _lore_marks(group["items"]),
+        "mids": _lore_mids(group["items"]),
     }
 
 
