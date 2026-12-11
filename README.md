@@ -162,6 +162,7 @@ Tek bir kaynağı denemek için: `python3 -c "import sentinel; ..."` ile ilgili
 ## Notlar
 
 - Token hiçbir zaman repoya yazılmaz; yalnızca GitHub secret olarak durur.
+- **cron-job.org tetikleyici token'ı 2027-01-25'te bitiyor; öncesinde yenile.**
 - `sentinel.db` bilinçli olarak commit edilir (state), `.gitignore`'a eklenmez.
 
 **Keepalive:** `.github/workflows/keepalive.yml` her ayın 1'inde `.keepalive` dosyasına tarih yazıp commit atar; amaç, 60 gün hareketsizlik yüzünden GitHub'ın `sentinel.yml` schedule'ını kendiliğinden kapatmasını önlemektir.
