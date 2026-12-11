@@ -405,7 +405,25 @@ EXPLANATIONS = {
     ),
 }
 
-_RE_APPLIED = re.compile(r"\bapplied\.", re.I)
+# "Applied." / "Applied, thanks" yalnizca satir basinda; "cannot be applied." eslesmez.
+_RE_APPLIED = re.compile(
+    r"(?mi)^[ \t]*(?:(?:sure,[ \t]*why not\.|(?:thanks|series|patch)[,.]?)[ \t]+)?applied"
+    r"(?:[ \t]+to[ \t]+\S+?)?(?:[.,!]|[ \t]*$)")
+# Yamayi alma yetkisi olan hwmon maintainer'i (ad ve e-posta ipuclari, kucuk harf).
+HWMON_MAINTAINERS = ["guenter roeck", "linux@roeck-us.net"]
+
+
+def unquoted(body):
+    """Gövdeden alıntı satırlarını (> ile başlayanlar) çıkarır."""
+    return "\n".join(l for l in (body or "").splitlines()
+                     if not l.lstrip().startswith((">", "&gt;")))
+
+
+def is_hwmon_maintainer(*texts):
+    blob = " ".join(t for t in texts if t).lower()
+    return any(h in blob for h in HWMON_MAINTAINERS)
+
+
 _RE_REVIEW = re.compile(r"(?mi)^\s*(reviewed-by|acked-by|tested-by)\s*:")
 _RE_CHANGES = re.compile(
     r"\b(?:nack|nak)\b|please fix|changes requested|v2 requested|"
@@ -419,7 +437,7 @@ _RE_SENTENCE = re.compile(r"[^.!?]+[.!?]")
 
 def classify_lore(title, body):
     title = title or ""
-    body = body or ""
+    body = unquoted(body)
     if _RE_APPLIED.search(body):
         return "lore_applied"
     if _RE_REVIEW.search(body):
@@ -467,6 +485,8 @@ VERDICTS = {
     "yellow": "🟡 coretemp.c'yi değiştiren bir yama — incele ve test et",
     "yellow_pull": "🟡 coretemp yaması içeren bir GIT PULL",
     "white": "⚪ Bilgi: coretemp sadece geçerken anılıyor",
+    "maintainers": "📋 MAINTAINERS değişikliği (coretemp girişi)",
+    "own": "⚪ Kendi mesajın yayında görüldü",
 }
 
 _RE_COREMAIN_DIFF = re.compile(
@@ -482,10 +502,12 @@ _RE_QUESTION = re.compile(
     r"is that a theoretic or a real problem|have you observed it on a real system", re.I)
 
 
-TODO_REVIEW = ("İncele ve test et: Claude'a yamayı Türkçe açıklat, canli-test.sh ile dene; "
-               "anladıysan Reviewed-by + Tested-by cevabı hazırlat. Maintainer başvurusu "
-               "için en değerli iş bu.")
-TODO_GLANCE = "Göz at: coretemp'i etkiliyorsa yorum yapılabilir; etkilemiyorsa geç."
+TODO_REVIEW = ("İncele, test et (canli-test.sh; istersen Claude'a yamayı Türkçe açıklat). "
+               "Anladıysan Reviewed-by/Tested-by ya da maintainer olarak Acked-by ver; "
+               "sorun varsa soru sor.")
+TODO_MAINTAINERS = ("Göz at: MAINTAINERS'ta coretemp girişi değişiyor; diff'teki M:/R: satırlarında "
+                    "adın ve adresin doğru mu bak. Kod değişmiyor, test gerekmiyor.")
+TODO_GLANCE = "Göz at: coretemp'i etkiliyorsa incele, anladıysan yorum yap; etkilemiyorsa geç."
 TODO_BUG = ("Senin işlemcinde (i7-14700F) yeniden üretilebilir mi bak; üretilirse yama "
             "fırsatı.")
 
@@ -494,6 +516,64 @@ def is_mine(*texts):
     """Metinlerde sahibin e-postası ya da adı geçiyor mu?"""
     blob = " ".join(t for t in texts if t).lower()
     return any(e in blob for e in MY_EMAILS) or any(h in blob for h in MY_NAME_HINTS)
+
+
+_HEADER_NAMES = ("from", "to", "cc", "bcc", "reply-to", "sender", "subject", "date",
+                 "message-id", "in-reply-to", "references", "mime-version", "content-type",
+                 "list-id", "x-mailing-list")
+_RE_HEADER = re.compile(r"^([A-Za-z][A-Za-z0-9-]*)\s*:\s*(.*)$")
+_RE_CC_LINE = re.compile(r"^\s*(?:cc|bcc)\s*:\s*(.*)$", re.I)
+
+
+# Ortak maintainer(lar): yazar bunlardan biriyse ek not düşülür, kırmızı alarm verilmez.
+CO_MAINTAINERS = [{"name": "aveline", "email": "jm5905938@gmail.com"}]
+
+
+def is_co_maintainer(*texts):
+    blob = " ".join(t for t in texts if t).lower()
+    return any(c["name"] in blob or c["email"] in blob for c in CO_MAINTAINERS)
+
+
+def split_mail_headers(text):
+    """Atom içeriğinin başındaki posta başlıklarını gövdeden ayırır: (başlıklar, gövde).
+
+    Başlık bloğu, bilinen başlık adlarıyla başlayan satırlardan (ve virgülle biten bir
+    To/Cc satırının devam satırlarından) oluşur; ilk başka satırda gövde başlar.
+    Başlık yoksa ({} , metin) döner. Başlıklar küçük harf anahtarlı sözlüktür.
+    """
+    lines = (text or "").splitlines()
+    headers, current, i = {}, None, 0
+    while i < len(lines):
+        line = lines[i].strip()
+        m = _RE_HEADER.match(line)
+        if m and (m.group(1).lower() in _HEADER_NAMES or m.group(1).lower().startswith("x-")):
+            current = m.group(1).lower()
+            headers[current] = (headers.get(current, "") + " " + m.group(2)).strip()
+        elif (current in ("to", "cc", "bcc") and line and not m
+              and (headers[current].endswith(",") or "@" in line or "<" in line)):
+            headers[current] += " " + line
+        else:
+            break
+        i += 1
+    return headers, "\n".join(lines[i:])
+
+
+def mail_mentions(item):
+    """(doğrudan, cc) — sahibin adı/adresi bu mailde nerede geçiyor?
+
+    doğrudan: To başlığında ya da gövde/konu satırlarında (alıntılar dahil).
+    cc: yalnızca Cc başlığında ya da gövdedeki "Cc:" satırlarında.
+    Yazar (From) sayılmaz; yazar kontrolü ayrıdır.
+    """
+    headers, body = split_mail_headers(item.get("summary", ""))
+    # Yama diff'indeki MAINTAINERS/kod bağlamı "adın geçiyor" sayılmaz: diff'ten öncesine bak.
+    body = re.split(r"(?m)^diff --git ", body, maxsplit=1)[0]
+    cc_lines = [m.group(1) for m in map(_RE_CC_LINE.match, body.splitlines()) if m]
+    body = "\n".join(l for l in body.splitlines() if not _RE_CC_LINE.match(l))
+    to = "" if is_co_maintainer(item.get("author", "")) else headers.get("to", "")
+    direct = is_mine(to, item.get("title", ""), body)
+    cc = is_mine(headers.get("cc", ""), headers.get("bcc", ""), *cc_lines)
+    return direct, cc
 
 
 def coretemp_shortlog_lines(text):
@@ -514,6 +594,33 @@ def touches_coretemp_diff(text):
     text = text or ""
     return bool(_RE_COREMAIN_DIFF.search(text) or _RE_DIFFSTAT_CORETEMP.search(text)
                 or _RE_SHORTLOG_CORETEMP.search(text))
+
+
+_RE_DIFF_FILE = re.compile(r"(?m)^diff --git a/(\S+)")
+
+
+def touches_maintainers_coretemp(text):
+    """Diff MAINTAINERS dosyasının coretemp girişine dokunuyor mu?
+
+    MAINTAINERS'a ait diff bölümünde (diff --git a/MAINTAINERS ... bir sonraki dosyaya
+    kadar) değişen satırda "coretemp" ya da bağlam/hunk başlığında "CORETEMP" giriş başlığı
+    geçiyorsa True (komşu girişin F: satırı yanlış pozitif vermesin).
+    """
+    text = text or ""
+    marks = list(_RE_DIFF_FILE.finditer(text))
+    for i, m in enumerate(marks):
+        if m.group(1) != "MAINTAINERS":
+            continue
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        for line in text[m.start():end].splitlines():
+            if line.startswith(("+++", "---", "diff ")):
+                continue
+            if line.startswith(("+", "-")):
+                if "coretemp" in line.lower():
+                    return True
+            elif "CORETEMP" in line:      # hunk başlığı / bağlam: giriş başlığı (büyük harf)
+                return True
+    return False
 
 
 def is_git_pull(title):
@@ -554,26 +661,46 @@ def _english_excerpt(summary):
 
 
 def lore_relevance(group):
-    """kırmızı: sahibin yaması/adı; sarı: başlıkta coretemp ya da coretemp.c diff'i; beyaz: geçerken."""
+    """kırmızı: sahibin yaması/adı; sarı: coretemp.c'ye dokunan diff/diffstat/shortlog;
+    maintainers: MAINTAINERS'ın coretemp girişi; beyaz: geçerken (konu coretemp olsa bile)."""
     items = group.get("items", [])
-    blob = [group.get("title", "")] + list(group.get("authors", []))
-    blob += [i.get("title", "") + " " + i.get("summary", "") for i in items]
-    if is_mine(*blob):
+    mine = [i for i in items if is_mine(i.get("author", ""))]
+    if items and len(mine) == len(items):
+        return "own"          # thread'deki tüm mailleri sahip yazdı: kırmızı alarm yok
+    others = [i for i in items if i not in mine]
+    if mine_started(items):
+        return "red"          # sahibin yamasına başkaları cevap yazmış
+    if is_mine(group.get("title", "")) or any(mail_mentions(i)[0] for i in others):
         return "red"
-    if any("coretemp" in i.get("title", "").lower() for i in items) \
-            or any(touches_coretemp_diff(i.get("summary", "")) for i in items):
+    if any(touches_coretemp_diff(_dequote(i.get("summary", ""))) for i in items):
         return "yellow"
+    if any(touches_maintainers_coretemp(_dequote(i.get("summary", ""))) for i in items):
+        return "maintainers"
     return "white"
+
+
+def _dequote(text):
+    """Alıntı öneklerini (> ) soyar: cevaplarda alıntılanan diff de coretemp.c'ye dokunur."""
+    return re.sub(r"(?m)^[ \t]*(?:>[ \t]*)+", "", text or "")
+
+
+def mine_started(items):
+    """Thread'i (Re: olmayan ilk mail) sahip mi başlattı ve başkaları da yazdı mı?"""
+    return (any(is_mine(i.get("author", "")) and not _RE_REPLY_PREFIX.match(i.get("title", ""))
+                for i in items)
+            and any(not is_mine(i.get("author", "")) for i in items))
 
 
 def _lore_events(items):
     """Thread'deki olayları (ad, ayrıntı) olarak sırayla çıkarır."""
     events = []
     for item in sorted(items, key=lambda i: i.get("updated") or ""):
-        body = item.get("summary", "")
+        full = item.get("summary", "")
+        body = unquoted(full)
         author = item.get("author", "") or "Biri"
         if _RE_APPLIED.search(body):
-            events.append(("applied", author))
+            events.append(("applied" if is_hwmon_maintainer(author) else "applied_other",
+                           author))
         if "sashiko" in author.lower() or re.search(r"\bbot\b", author.lower()):
             events.append(("bot_ok" if _RE_NO_ISSUES.search(body) else "bot", author))
         if _RE_TAGS.search(body):
@@ -638,6 +765,8 @@ def explain_lore_group(group, level):
     texts = {
         "applied": lambda a: (f"{esc(a)} yamayı kabul etti (Applied): yani yama çekirdeğe "
                               "girecek."),
+        "applied_other": lambda a: (f"Birisi ({esc(a)}) \"Applied\" yazdı; yazan hwmon "
+                                    "maintainer'ı olmadığı için yamanın kabul edildiği kesin değil."),
         "bot_ok": lambda a: (f"Otomatik yapay zekâ incelemesi ({esc(a)}) yamada sorun "
                              "bulmadı."),
         "bot": lambda a: f"Otomatik yapay zekâ incelemesi ({esc(a)}) yamaya bir not bıraktı.",
@@ -659,19 +788,31 @@ def explain_lore_group(group, level):
                  "bulmadı.")
         sentences = [combo] + [texts[k](a) for k, a in events if k not in ("applied", "bot_ok")]
 
-    reason = None
+    reasons = []
     if level == "white":
-        reason = ("Bu yazışma yalnızca içinde \"coretemp\" kelimesi geçtiği için listeye "
-                  "düştü; coretemp.c'ye dokunmuyor.")
+        reasons.append("Bu yazışma yalnızca içinde \"coretemp\" kelimesi geçtiği için listeye "
+                       "düştü; coretemp.c'ye dokunmuyor.")
     elif level == "red":
-        reason = "Yazışmada senin adın ya da e-postan geçiyor."
-    keep = 3 - 1 - (1 if reason else 0)
-    sentences = [intro] + sentences[:keep] + ([reason] if reason else [])
+        if mine_started(items):
+            reasons.append("Senin gönderdiğin yazışmaya cevap geldi.")
+        else:
+            reasons.append("Yazışmada adın geçiyor; coretemp maintainer'ı olarak sana "
+                           "yöneltilmiş olabilir.")
+    if any(is_co_maintainer(i.get("author", "")) for i in items):
+        reasons.append("Ortak maintainer Aveline'in yaması; senin onayın/incelemen "
+                       "beklenebilir.")
+    if level != "red" and any(mail_mentions(i)[1] for i in items):
+        reasons.append("Sana Cc'lendi.")
+    reasons = reasons[:2]
+    keep = max(0, 3 - 1 - len(reasons))
+    sentences = [intro] + sentences[:keep] + reasons
 
     if level == "white":
         todo = TODO_GLANCE
+    elif level == "maintainers":
+        todo = TODO_MAINTAINERS
     elif level == "red":
-        if "changes" in kinds:
+        if "changes" in kinds and mine_started(items):
             nxt = next_version(i.get("title", "") for i in items)
             todo = f"Linke tıklayıp yorumları oku, yamanı düzeltip v{nxt} gönder."
         elif "applied" in kinds:
@@ -791,14 +932,57 @@ def apply_marks(conn, msg):
         mark_seen(conn, item_id, source, title, state)
 
 
+# Gönderim önceliği: küçük sayı önce gider (kırmızı > MAINTAINERS > sarı > beyaz > kendi mesajın).
+LEVEL_PRIORITY = {"red": 0, "maintainers": 1, "yellow": 2, "white": 3, "own": 4}
+
+
+def message_sort_key(msg):
+    """Önce seviye, sonra tarih (yeni önce). Seviyesi bilinmeyen mesaj sarı sayılır."""
+    return (LEVEL_PRIORITY.get(msg.get("level"), LEVEL_PRIORITY["yellow"]),
+            _neg_date(msg.get("date") or ""))
+
+
+def _neg_date(date):
+    # Tarih metnini ters sıralamak için karakterleri tersine çevir (ISO biçimi sözlük sıralı).
+    return tuple(-ord(c) for c in date) if date else (1,)   # tarihsiz en sona
+
+
+def dedupe_messages(messages):
+    """Aynı mail hem Patchwork'te (yeni yama) hem lore'da yeni geldiyse tek bildirim bırakır.
+
+    Patchwork mesajı atılmaz, lore mesajına katlanır: seen kayıtları (marks) lore
+    mesajına eklenir; lore mesajı gönderilince ikisi de görüldü olur, ertelenirse ikisi
+    de sonraki koşuda yine gelir. Hiçbir kayıt işaretsiz kaybolmaz.
+    """
+    lore_by_mid = {}
+    for m in messages:
+        if m.get("source") == "lore":
+            for mid in m.get("mids", []):
+                lore_by_mid.setdefault(mid, m)
+    result = []
+    for m in messages:
+        target = None
+        if m.get("source") == "patchwork" and m.get("is_new"):
+            target = next((lore_by_mid[mid] for mid in m.get("mids", []) if mid in lore_by_mid),
+                          None)
+        if target is None:
+            result.append(m)
+        else:
+            target["marks"] = list(target["marks"]) + list(m["marks"])
+            if (LEVEL_PRIORITY.get(m.get("level"), 2)
+                    < LEVEL_PRIORITY.get(target.get("level"), 2)):
+                target["level"] = m["level"]
+    return result
+
+
 def dispatch(conn, config, messages, is_baseline):
     """Bildirimleri gonderir; tek kosuda en fazla max_messages mesaj.
 
-    messages: [{"source","id","date","text","marks"}] — en yeni once gonderilir,
-    limiti asanlar icin tek satir "N kayit daha var" notu dusulur.
-    Seen isareti ("marks") yalnizca mesaj BASARIYLA gidince islenir; gonderilemeyen
-    kayit sonraki kosuda tekrar denenir. Limiti asan (filtrelenen) kayitlar ve
-    baseline kosusu kayitlari ise hemen isaretlenir.
+    Siralama: once seviye (kirmizi > MAINTAINERS > sari > beyaz > kendi mesajin), sonra
+    tarih (yeni once). Seen isareti ("marks") yalnizca mesaj BASARIYLA gidince islenir;
+    gonderilemeyen kayit sonraki kosuda tekrar denenir. Limiti asan kayitlar ISARETLENMEZ:
+    sonraki kosuda yeniden gelir ("ertelendi" notu). Baseline kosusu kayitlari hemen
+    isaretlenir.
     """
     if is_baseline or not messages:
         for msg in messages:
@@ -806,8 +990,8 @@ def dispatch(conn, config, messages, is_baseline):
         return 0
 
     max_messages = int(resolve_setting(config, "max_messages"))
-    ordered = sorted(messages, key=lambda m: m.get("date") or "", reverse=True)
-    to_send, dropped = ordered[:max_messages], ordered[max_messages:]
+    ordered = sorted(dedupe_messages(messages), key=message_sort_key)
+    to_send, deferred = ordered[:max_messages], ordered[max_messages:]
 
     sent = 0
     for msg in to_send:
@@ -824,10 +1008,9 @@ def dispatch(conn, config, messages, is_baseline):
             print(f"[uyari] {msg['source']} mesaji gonderilemedi, sonraki kosuda tekrar denenecek.",
                   file=sys.stderr)
 
-    for msg in dropped:
-        apply_marks(conn, msg)
-    if dropped:
-        note = f"ℹ️ <b>{len(dropped)} kayıt daha var</b> (bir sonraki koşuda gönderilmeyecek, filtrelendi)."
+    if deferred:
+        note = (f"ℹ️ <b>{len(deferred)} kayıt sonraki koşuya ertelendi</b> "
+                "(tek koşuda en çok bu kadar mesaj gider; kalanlar sonraki koşularda gelir).")
         if config.get("dry_run"):
             print(f"\n--- DRY_RUN not ---\n{note}")
         else:
@@ -874,27 +1057,49 @@ def patchwork_relevance(patch):
     sub = patch.get("submitter") or {}
     if is_mine(sub.get("name"), sub.get("email"), patch.get("name")):
         return "red"
-    if "coretemp" in (patch.get("name") or "").lower() \
-            or touches_coretemp_diff(patch.get("diff") or ""):
+    diff = patch.get("diff")
+    if touches_coretemp_diff(diff or ""):
         return "yellow"
+    if touches_maintainers_coretemp(diff or ""):
+        return "maintainers"
+    if not diff:
+        # Patchwork liste uc noktasi diff dondurmez; yalnizca baslik bilinir.
+        name = (patch.get("name") or "").strip()
+        if re.match(r"(?:\[[^\]]*\]\s*)?MAINTAINERS\b", name) and "coretemp" in name.lower():
+            return "maintainers"
+        if "coretemp" in name.lower():
+            return "yellow"
     return "white"
+
+
+def patchwork_mid(patch):
+    """Patchwork'ün msgid alanı ("<...@host>") -> lore'daki Message-ID biçimi."""
+    return (patch.get("msgid") or "").strip().strip("<>").strip() or None
 
 
 def _patchwork_todo(level, todo):
     """Başkasının yamasında (sarı/beyaz) inceleme-test yönlendirmesi; kırmızıda eski metin."""
     if level == "yellow":
         return TODO_REVIEW
+    if level == "maintainers":
+        return TODO_MAINTAINERS
     if level == "white":
         return TODO_GLANCE
     return todo
 
 
-def _patchwork_sentences(level, sentence):
+def _patchwork_sentences(level, sentence, patch=None):
     cümleler = [sentence]
     if level == "red":
         cümleler.append("Bu senin gönderdiğin yama.")
+    elif level == "maintainers":
+        cümleler.append("Yama yalnızca MAINTAINERS dosyasındaki coretemp girişini değiştiriyor.")
     elif level == "white":
         cümleler.append("Yama coretemp.c'ye dokunmuyor, yalnızca aramaya takıldı.")
+    sub = (patch or {}).get("submitter") or {}
+    if is_co_maintainer(sub.get("name"), sub.get("email")):
+        cümleler.append("Ortak maintainer Aveline'in yaması; senin onayın/incelemen "
+                        "beklenebilir.")
     return cümleler
 
 
@@ -944,16 +1149,33 @@ def check_patchwork(conn, config, is_baseline, messages):
                 # Yeni sorgunun eski gecmisi: sessizce gorulmus say.
                 mark_seen(conn, p_id, "patchwork", title, p_state)
                 continue
-            sentence, todo = explain_patchwork_state(p_state, is_new=True)
+            mid = patchwork_mid(patch)
+            marks = [(p_id, "patchwork", title, p_state)]
+            if mid:
+                if is_seen(conn, "mid:" + mid, "lore"):
+                    # Ayni mail lore'dan zaten bildirildi: cift bildirim olmasin.
+                    mark_seen(conn, p_id, "patchwork", title, p_state)
+                    continue
+                marks.append(("mid:" + mid, "lore", raw_name, None))
+            if is_mine(submitter_raw, (patch.get("submitter") or {}).get("email")):
+                level = "own"
+                text = (f"<b>{html.escape(VERDICTS['own'])}</b>\n🆕 <i>{title}</i> "
+                        f"(Patchwork)\n🔗 {web_url}")
+            else:
+                sentence, todo = explain_patchwork_state(p_state, is_new=True)
+                text = render_message(
+                    level, [f"🆕 <i>{title}</i>", f"({date_str} · {submitter})"],
+                    _patchwork_sentences(level, sentence, patch),
+                    _patchwork_todo(level, todo), web_url)
             messages.append({
                 "source": "patchwork",
+                "level": level,
+                "is_new": True,
+                "mids": [mid] if mid else [],
                 "id": p_id,
                 "date": patch.get("date") or "",
-                "marks": [(p_id, "patchwork", title, p_state)],
-                "text": render_message(
-                    level, [f"🆕 <i>{title}</i>", f"({date_str} · {submitter})"],
-                    _patchwork_sentences(level, sentence),
-                    _patchwork_todo(level, todo), web_url),
+                "marks": marks,
+                "text": text,
             })
         elif p_state and p_state != old_state:
             # state'i henuz izlenmeyen eski kayitlar (migration sonrasi NULL)
@@ -966,12 +1188,13 @@ def check_patchwork(conn, config, is_baseline, messages):
                          f"{html.escape(STATE_TR.get(p_state, p_state))})")
             messages.append({
                 "source": "patchwork",
+                "level": level,
                 "id": p_id,
                 "date": patch.get("date") or "",
                 "marks": [(p_id, "patchwork", title, p_state)],
                 "text": render_message(
                     level, [f"🔄 <i>{title}</i>", f"({date_str} · {submitter})"],
-                    _patchwork_sentences(level, sentence),
+                    _patchwork_sentences(level, sentence, patch),
                     _patchwork_todo(level, todo), web_url),
             })
 
@@ -1059,18 +1282,18 @@ def compose_stable_message(group):
                 "taşıdı (stable backport)."]
         todo = ("İncele: eski daldaki coretemp.c ile karşılaştır (valid alanı, 0x7f/0xff "
                 "maske farkları); inceleme-adaylari/BENIOKU.md kontrol listesini kullan. "
-                "Doğruysa Reviewed-by, sorun varsa soru.")
+                "Doğruysa Reviewed-by/Acked-by ver, sorun varsa soru sor.")
     info = [f"📧 <i>{html.escape(short(group['title'], 160))}</i>", f"({html.escape(meta)})"]
     text = render_message("yellow", ["\n".join(info)], what, todo, group["link"],
                           verdict=verdict)
     return {
         "source": "lore",
+        "level": "yellow",
         "id": group["key"],
         "date": group["date"],
         "text": text,
-        "marks": [(i["id"], "lore", i["title"], None) for i in group["items"]]
-                 + [("mid:" + i["mid"], "lore", i["title"], None)
-                    for i in group["items"] if i.get("mid")],
+        "marks": _lore_marks(group["items"]),
+        "mids": _lore_mids(group["items"]),
     }
 
 
@@ -1126,11 +1349,36 @@ def lore_group_kind(group):
     return newest
 
 
+def _lore_marks(items):
+    """Thread maillerinin seen kayıtları; Message-ID anahtarı Patchwork/lore tekilleştirmesi içindir."""
+    return ([(i["id"], "lore", i["title"], None) for i in items]
+            + [("mid:" + i["mid"], "lore", i["title"], None) for i in items if i.get("mid")])
+
+
+def _lore_mids(items):
+    return [i["mid"] for i in items if i.get("mid")]
+
+
+def compose_own_message(group):
+    """Sahibin kendi mesajı yayında göründü: tek satırlık gri not (kırmızı alarm değil)."""
+    subject = html.escape(short(group["title"], 120))
+    extra = f" ({group['count']} mail)" if group["count"] > 1 else ""
+    text = (f"<b>{html.escape(VERDICTS['own'])}</b>\n📧 <i>{subject}</i>{extra}\n"
+            f"🔗 {group['link']}")
+    return {
+        "source": "lore", "level": "own", "id": group["key"], "date": group["date"],
+        "text": text, "marks": _lore_marks(group["items"]),
+        "mids": _lore_mids(group["items"]),
+    }
+
+
 def compose_lore_message(group):
     """Bir thread'in tüm yeni maillerini tek, sade Türkçe bildirim metnine çevirir."""
     if group.get("stable_kind"):
         return compose_stable_message(group)
     level = lore_relevance(group)
+    if level == "own":
+        return compose_own_message(group)
     sentences, todo = explain_lore_group(group, level)
     authors = ", ".join(group["authors"][:3])
     if len(group["authors"]) > 3:
@@ -1149,10 +1397,12 @@ def compose_lore_message(group):
                           original=original, verdict=verdict)
     return {
         "source": "lore",
+        "level": level,
         "id": group["key"],
         "date": group["date"],
         "text": text,
-        "marks": [(i["id"], "lore", i["title"], None) for i in group["items"]],
+        "marks": _lore_marks(group["items"]),
+        "mids": _lore_mids(group["items"]),
     }
 
 
@@ -1280,6 +1530,7 @@ def check_bugzilla(conn, config, is_baseline, messages):
                 what.append("Kayıtta senin adın ya da e-postan geçiyor.")
             messages.append({
                 "source": "bugzilla",
+                "level": level,
                 "id": b_id,
                 "date": bug.get("last_change_time") or "",
                 "marks": [(b_id, "bugzilla", summary_raw, status)],
@@ -1403,7 +1654,8 @@ def check_git_commits(conn, config, is_baseline, messages):
                     mark_seen(conn, cid, "git", title_raw, None)
                     continue
 
-                level = "red" if (starred or is_mine(author, item["summary"])) else "yellow"
+                level = "red" if (starred or is_mine(author, "\n".join(
+                    l for l in item["summary"].splitlines() if not _RE_CC_LINE.match(l)))) else "yellow"
                 info = [
                     f"{'⭐ ' if starred else ''}💾 <b>[git · {html.escape(tree_cfg['label'])}]</b> "
                     f"{html.escape(short(title_raw, 160))}",
@@ -1422,6 +1674,7 @@ def check_git_commits(conn, config, is_baseline, messages):
                 todo = GIT_TODO_RED if level == "red" else GIT_TODO
                 messages.append({
                     "source": "git",
+                    "level": level,
                     "id": cid,
                     "date": item["updated"],
                     "marks": [(cid, "git", title_raw, None)],

@@ -276,7 +276,9 @@ class PatchworkTest(unittest.TestCase):
         mine2["submitter"] = {"name": "Asaf", "email": "asafbertizlioglu@gmail.com"}
         _, msgs = self.run_check({"asafbertizlioglu": [mine, mine2]})
         self.assertEqual([m["id"] for m in msgs], ["22"])
-        self.assertIn("🔴", msgs[0]["text"])
+        self.assertEqual(msgs[0]["level"], "own")
+        self.assertIn("Kendi mesajın yayında görüldü", msgs[0]["text"])
+        self.assertNotIn("🔴", msgs[0]["text"])
 
     def test_state_change_still_reported(self):
         self.run_check({"q=coretemp": [patch_json(1)]})
@@ -306,12 +308,45 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(sent, 1)
         self.assertTrue(sentinel.is_seen(self.conn, "1", "patchwork"))
 
-    def test_dropped_over_limit_are_marked(self):
+    def test_over_limit_deferred_not_marked_and_sent_next_run(self):
         cfg = make_config(max_messages=1)
-        with mock.patch.object(sentinel, "send_telegram", return_value=True):
+        with mock.patch.object(sentinel, "send_telegram", return_value=True) as tg:
             sentinel.dispatch(self.conn, cfg, [self.msg(1), self.msg(2)], False)
-        self.assertTrue(sentinel.is_seen(self.conn, "1", "patchwork"))
+        # yeni tarihli (2) gider, 1 ertelenir ve isaretlenmez
         self.assertTrue(sentinel.is_seen(self.conn, "2", "patchwork"))
+        self.assertFalse(sentinel.is_seen(self.conn, "1", "patchwork"))
+        self.assertIn("1 kayıt sonraki koşuya ertelendi", tg.call_args_list[-1][0][2])
+        # sonraki kosuda yalniz kalan gelir ve gider: birikme yok
+        with mock.patch.object(sentinel, "send_telegram", return_value=True):
+            sent = sentinel.dispatch(self.conn, cfg, [self.msg(1)], False)
+        self.assertEqual(sent, 1)
+        self.assertTrue(sentinel.is_seen(self.conn, "1", "patchwork"))
+
+    def test_priority_order_level_then_date(self):
+        def m(i, level, date):
+            d = self.msg(i)
+            d.update(level=level, date=date, text=f"m{i}")
+            return d
+        msgs = [m(1, "white", "2026-12-09"), m(2, "yellow", "2026-12-08"),
+                m(3, "red", "2026-12-01"), m(4, "maintainers", "2026-12-07"),
+                m(5, "yellow", "2026-12-09"), m(6, "own", "2026-12-10")]
+        sent_texts = []
+        cfg = make_config(max_messages=5)
+        with mock.patch.object(sentinel, "send_telegram",
+                               side_effect=lambda t, c, text: sent_texts.append(text) or True):
+            sentinel.dispatch(self.conn, cfg, msgs, False)
+        self.assertEqual(sent_texts[:5], ["m3", "m4", "m5", "m2", "m1"])
+        self.assertIn("1 kayıt sonraki koşuya ertelendi", sent_texts[5])
+        self.assertFalse(sentinel.is_seen(self.conn, "6", "patchwork"))
+
+    def test_red_never_deferred_by_old_white(self):
+        cfg = make_config(max_messages=1)
+        red = self.msg(1); red.update(level="red", date="2026-01-01")
+        white = self.msg(2); white.update(level="white", date="2026-12-01")
+        with mock.patch.object(sentinel, "send_telegram", return_value=True):
+            sentinel.dispatch(self.conn, cfg, [white, red], False)
+        self.assertTrue(sentinel.is_seen(self.conn, "1", "patchwork"))
+        self.assertFalse(sentinel.is_seen(self.conn, "2", "patchwork"))
 
 
 def atom(entries):
@@ -500,14 +535,22 @@ class PlainMessageTest(unittest.TestCase):
         self.assertNotIn("Orijinal (İngilizce)", text)
         self.assertTrue(text.rstrip().endswith("https://lore/x"))
 
-    def test_yellow_when_title_has_coretemp(self):
+    def test_title_only_coretemp_without_diff_is_white(self):
+        items = [lore_item("Re: [PATCH] hwmon: (coretemp) Fix X", "Biri",
+                           "2026-11-16T08:00:00Z", "Is that a real problem?")]
+        group = sentinel.build_lore_groups(items)[0]
+        self.assertEqual(sentinel.lore_relevance(group), "white")
+
+    def test_yellow_when_patch_with_diff_has_coretemp(self):
         items = [lore_item("[PATCH] hwmon: (coretemp) Fix X", "Biri", "2026-11-16T08:00:00Z",
-                           "Fixes a thing.")]
+                           "Fixes a thing.\n---\ndiff --git a/drivers/hwmon/coretemp.c "
+                           "b/drivers/hwmon/coretemp.c\n+x")]
         group = sentinel.build_lore_groups(items)[0]
         self.assertEqual(sentinel.lore_relevance(group), "yellow")
         text = sentinel.compose_lore_message(group)["text"]
         self.assertIn("🟡", text.split("\n")[0])
-        self.assertIn("Reviewed-by + Tested-by", text)
+        self.assertIn("Acked-by", text)
+        self.assertNotIn("en değerli", text)
         self.assertIn("Biri", text)
         self.assertTrue(text.rstrip().endswith("https://lore/x"))
 
@@ -516,6 +559,47 @@ class PlainMessageTest(unittest.TestCase):
         items = [lore_item("[PATCH] hwmon: tweak", "Biri", "2026-11-16T08:00:00Z", diff)]
         group = sentinel.build_lore_groups(items)[0]
         self.assertEqual(sentinel.lore_relevance(group), "yellow")
+
+    MAINT_DIFF = ("Subject\n---\n MAINTAINERS | 2 +-\n"
+                  "diff --git a/MAINTAINERS b/MAINTAINERS\n--- a/MAINTAINERS\n+++ b/MAINTAINERS\n"
+                  "@@ -1,3 +1,3 @@ CORETEMP HARDWARE MONITORING DRIVER\n"
+                  " CORETEMP HARDWARE MONITORING DRIVER\n"
+                  "-R:\tAsaf <asaf@example.com>\n+M:\tAveline Noir <jm5905938@gmail.com>\n"
+                  " F:\tdrivers/hwmon/coretemp.c\n")
+
+    def test_maintainers_only_patch_is_not_yellow(self):
+        items = [lore_item("[PATCH] MAINTAINERS: Update coretemp entry", "Biri",
+                           "2026-11-16T08:00:00Z", self.MAINT_DIFF.replace("Asaf", "X").replace("asaf@", "x@"))]
+        group = sentinel.build_lore_groups(items)[0]
+        self.assertEqual(sentinel.lore_relevance(group), "maintainers")
+        text = sentinel.compose_lore_message(group)["text"]
+        self.assertIn("📋 MAINTAINERS değişikliği (coretemp girişi)", text.split("\n")[0])
+        self.assertNotIn("coretemp.c'yi değiştiren", text)
+        self.assertIn("MAINTAINERS'ta coretemp girişi", text)
+
+    def test_maintainers_other_section_not_flagged(self):
+        d = ("diff --git a/MAINTAINERS b/MAINTAINERS\n@@ -1 +1 @@ NCT6775 DRIVER\n"
+             "-M:\ta\n+M:\tb\n")
+        self.assertFalse(sentinel.touches_maintainers_coretemp(d))
+        self.assertFalse(sentinel.touches_maintainers_coretemp(
+            "diff --git a/drivers/hwmon/coretemp.c b/x\n+coretemp"))
+
+    def test_coretemp_c_plus_maintainers_is_yellow(self):
+        body = self.MAINT_DIFF + "diff --git a/drivers/hwmon/coretemp.c b/drivers/hwmon/coretemp.c\n+x"
+        items = [lore_item("[PATCH] hwmon: (coretemp) X", "Biri", "2026-11-16T08:00:00Z",
+                           body.replace("Asaf", "X").replace("asaf@", "x@"))]
+        self.assertEqual(sentinel.lore_relevance(sentinel.build_lore_groups(items)[0]), "yellow")
+
+    def test_patchwork_maintainers_levels(self):
+        base = {"submitter": {"name": "X", "email": "x@y.z"}}
+        self.assertEqual(sentinel.patchwork_relevance(
+            dict(base, name="[PATCH] MAINTAINERS: coretemp: update", diff=None)), "maintainers")
+        self.assertEqual(sentinel.patchwork_relevance(
+            dict(base, name="hwmon: tweak", diff=self.MAINT_DIFF.replace("Asaf", "X").replace("asaf@", "x@"))),
+            "maintainers")
+        # diff var ve coretemp.c'ye dokunmuyorsa, baslikta coretemp olsa da beyaz
+        self.assertEqual(sentinel.patchwork_relevance(
+            dict(base, name="hwmon: (coretemp) foo", diff="diff --git a/x.c b/x.c\n+1")), "white")
 
     def test_git_pull_fixture_touches_coretemp(self):
         import email
@@ -557,9 +641,7 @@ class PlainMessageTest(unittest.TestCase):
         self.assertIn("🔴", sentinel.compose_lore_message(group)["text"].split("\n")[0])
 
     def test_red_for_my_email_and_name(self):
-        for who, body in [("Asaf Nuri Bertizlioğlu", "x coretemp"),
-                          ("Biri", "Cc: Asaf <ycistak@gmail.com>\ncoretemp"),
-                          ("Biri", "Tested-by: A <asafbertizlioglu@gmail.com>")]:
+        for who, body in [("Biri", "Tested-by: A <asafbertizlioglu@gmail.com>")]:
             items = [lore_item("[PATCH] hwmon: foo", who, "2026-11-16T08:00:00Z", body)]
             group = sentinel.build_lore_groups(items)[0]
             with self.subTest(who=who):
@@ -567,6 +649,77 @@ class PlainMessageTest(unittest.TestCase):
                 text = sentinel.compose_lore_message(group)["text"]
                 self.assertIn("🔴 Senin yaman hakkında — bakman lazım", text)
                 self.assertIn("Orijinal (İngilizce)", text)
+
+    def test_mention_vs_cc_split(self):
+        def run(body, title="[PATCH] hwmon: foo"):
+            items = [lore_item(title, "Biri", "2026-11-16T08:00:00Z", body)]
+            g = sentinel.build_lore_groups(items)[0]
+            return sentinel.lore_relevance(g), sentinel.compose_lore_message(g)["text"]
+        # yalniz Cc'de gecmek kirmizi degil
+        level, text = run("From: Biri <b@x.y>\nTo: linux-hwmon@vger.kernel.org\n"
+                          "Cc: Asaf <ycistak@gmail.com>, Y <y@z.w>\ncoretemp\nBody")
+        self.assertEqual(level, "white")
+        self.assertIn("Sana Cc'lendi.", text)
+        self.assertNotIn("🔴", text)
+        # satir devami (virgulle biten Cc)
+        level, _ = run("To: a@b.c\nCc: Y <y@z.w>,\nAsaf <asafbertizlioglu@gmail.com>\nSubject: x\nBody")
+        self.assertEqual(level, "white")
+        # gövdedeki Cc: trailer'i da hafif
+        level, text = run("Fix thing.\nCc: Asaf <ycistak@gmail.com>\nSigned-off-by: B <b@x.y>")
+        self.assertEqual(level, "white")
+        # To'da gecmek dogrudan
+        level, text = run("To: Asaf <ycistak@gmail.com>\nCc: x@y.z\nBody")
+        self.assertEqual(level, "red")
+        self.assertIn("Yazışmada adın geçiyor; coretemp maintainer'ı olarak sana yöneltilmiş "
+                      "olabilir.", text)
+        # govdede (alinti dahil) gecmek dogrudan
+        level, _ = run("Hi,\n> Asaf Bertizlioğlu wrote:\nNo.")
+        self.assertEqual(level, "red")
+
+    def test_aveline_patch_gets_note_not_red(self):
+        items = [lore_item("[PATCH] hwmon: (coretemp) Fix Y", "Aveline Noir",
+                           "2026-11-16T08:00:00Z",
+                           "diff --git a/drivers/hwmon/coretemp.c b/drivers/hwmon/coretemp.c\n+x")]
+        g = sentinel.build_lore_groups(items)[0]
+        self.assertEqual(sentinel.lore_relevance(g), "yellow")
+        text = sentinel.compose_lore_message(g)["text"]
+        self.assertIn("Ortak maintainer Aveline'in yaması; senin onayın/incelemen beklenebilir.",
+                      text)
+        self.assertNotIn("🔴", text)
+        pw = {"name": "hwmon: (coretemp) Y", "submitter": {"name": "Aveline Noir", "email": "a@b.c"}}
+        self.assertNotEqual(sentinel.patchwork_relevance(pw), "red")
+        self.assertIn("Ortak maintainer Aveline", " ".join(
+            sentinel._patchwork_sentences("yellow", "s", pw)))
+        self.assertTrue(sentinel.is_co_maintainer("x", "jm5905938@gmail.com"))
+        self.assertFalse(sentinel.is_co_maintainer("Guenter Roeck"))
+
+    def test_split_mail_headers(self):
+        h, body = sentinel.split_mail_headers("From: A <a@b.c>\nTo: x@y.z\nBody line\nCc: later")
+        self.assertEqual(h["to"], "x@y.z")
+        self.assertEqual(body, "Body line\nCc: later")
+        self.assertEqual(sentinel.split_mail_headers("Just body"), ({}, "Just body"))
+        h, _ = sentinel.split_mail_headers("Tested-by: me\nx")
+        self.assertEqual(h, {})
+
+    def test_own_message_is_gray_one_liner_not_red(self):
+        items = [lore_item("[PATCH] hwmon: (coretemp) foo", "Asaf Nuri Bertizlioğlu",
+                           "2026-11-16T08:00:00Z", "x coretemp", link="https://lore/own/")]
+        group = sentinel.build_lore_groups(items)[0]
+        self.assertEqual(sentinel.lore_relevance(group), "own")
+        msg = sentinel.compose_lore_message(group)
+        self.assertEqual(msg["level"], "own")
+        self.assertNotIn("🔴", msg["text"])
+        self.assertIn("Kendi mesajın yayında görüldü", msg["text"])
+        self.assertLessEqual(len(msg["text"].splitlines()), 3)
+        self.assertEqual(msg["marks"][0][0], items[0]["id"])
+
+    def test_reply_to_my_patch_stays_red(self):
+        items = [lore_item("[PATCH] hwmon: (coretemp) foo", "Asaf Bertizlioğlu",
+                           "2026-11-16T08:00:00Z", "x"),
+                 lore_item("Re: [PATCH] hwmon: (coretemp) foo", "Biri",
+                           "2026-11-16T09:00:00Z", "Looks wrong.")]
+        group = sentinel.build_lore_groups(items)[0]
+        self.assertEqual(sentinel.lore_relevance(group), "red")
 
     def test_changes_requested_todo(self):
         items = [
@@ -602,7 +755,7 @@ class PlainMessageTest(unittest.TestCase):
         self.assertEqual(sentinel.next_version([]), 2)
 
     def test_english_excerpt_is_short_and_labelled(self):
-        long = "word " * 200
+        long = "word " * 200 + "\ndiff --git a/drivers/hwmon/coretemp.c b/drivers/hwmon/coretemp.c\n"
         items = [lore_item("[PATCH] hwmon: (coretemp) X", "Biri", "2026-11-16T08:00:00Z", long)]
         text = sentinel.compose_lore_message(sentinel.build_lore_groups(items)[0])["text"]
         part = text.split("Orijinal (İngilizce):\n<i>")[1].split("</i>")[0]
@@ -659,7 +812,182 @@ class PlainMessageTest(unittest.TestCase):
         self.assertNotIn("Reviewed-by", text)
 
 
+class DedupeTest(unittest.TestCase):
+    def test_patchwork_new_folded_into_lore_same_mid_no_loss(self):
+        conn = sentinel.init_db(":memory:")
+        lore = {"source": "lore", "level": "yellow", "id": "g", "date": "2026-12-01",
+                "text": "L", "mids": ["abc@x"], "marks": [("i1", "lore", "t", None)]}
+        pw = {"source": "patchwork", "level": "yellow", "is_new": True, "id": "7",
+              "date": "2026-12-01", "text": "P", "mids": ["abc@x"],
+              "marks": [("7", "patchwork", "t", "new")]}
+        other = {"source": "patchwork", "level": "yellow", "is_new": True, "id": "8",
+                 "date": "2026-12-01", "text": "Q", "mids": ["zzz@x"],
+                 "marks": [("8", "patchwork", "t", "new")]}
+        state = {"source": "patchwork", "level": "yellow", "id": "9", "date": "2026-12-01",
+                 "text": "S", "mids": ["abc@x"], "marks": [("9", "patchwork", "t", "accepted")]}
+        out = sentinel.dedupe_messages([pw, lore, other, state])
+        self.assertEqual(sorted(m["text"] for m in out), ["L", "Q", "S"])
+        texts = []
+        with mock.patch.object(sentinel, "send_telegram",
+                               side_effect=lambda *a: texts.append(a[2]) or True):
+            sentinel.dispatch(conn, make_config(max_messages=10), [pw, lore, other, state], False)
+        self.assertEqual(len(texts), 3)
+        self.assertTrue(sentinel.is_seen(conn, "7", "patchwork"))   # katlanan da gorulmus
+        self.assertTrue(sentinel.is_seen(conn, "i1", "lore"))
+
+    def test_folded_patchwork_not_marked_when_lore_deferred(self):
+        conn = sentinel.init_db(":memory:")
+        lore = {"source": "lore", "level": "white", "id": "g", "date": "2026-12-01",
+                "text": "L", "mids": ["abc@x"], "marks": [("i1", "lore", "t", None)]}
+        pw = {"source": "patchwork", "level": "yellow", "is_new": True, "id": "7",
+              "date": "2026-12-01", "text": "P", "mids": ["abc@x"],
+              "marks": [("7", "patchwork", "t", "new")]}
+        red = {"source": "git", "level": "red", "id": "r", "date": "2026-12-02", "text": "R",
+               "marks": [("r", "git", "t", None)]}
+        with mock.patch.object(sentinel, "send_telegram", return_value=True):
+            sentinel.dispatch(conn, make_config(max_messages=1), [pw, lore, red], False)
+        self.assertFalse(sentinel.is_seen(conn, "7", "patchwork"))
+        self.assertFalse(sentinel.is_seen(conn, "i1", "lore"))
+
+    def test_patchwork_new_skipped_when_lore_already_saw_mid(self):
+        pt = PatchworkTest("test_url_has_order_and_per_page")
+        pt.setUp()
+        pt.run_check({"q=coretemp": [patch_json(1)]})   # taban cizgisi
+        sentinel.mark_seen(pt.conn, "mid:abc@x", "lore", "t", None)
+        p = patch_json(2)
+        p["msgid"] = "<abc@x>"
+        _, msgs = pt.run_check({"q=coretemp": [p]})
+        self.assertEqual(msgs, [])
+        self.assertTrue(sentinel.is_seen(pt.conn, "2", "patchwork"))
+
+    def test_patchwork_new_marks_mid_so_lore_skips(self):
+        pt = PatchworkTest("test_url_has_order_and_per_page")
+        pt.setUp()
+        pt.run_check({"q=coretemp": [patch_json(1)]})
+        p = patch_json(2)
+        p["msgid"] = "<abc@x>"
+        _, msgs = pt.run_check({"q=coretemp": [p]})
+        self.assertEqual(len(msgs), 1)
+        self.assertIn(("mid:abc@x", "lore", p["name"], None), msgs[0]["marks"])
+
+
+class AppliedRegexTest(unittest.TestCase):
+    def kind(self, body, title="Re: [PATCH] hwmon: (coretemp) X"):
+        return sentinel.classify_lore(title, body)
+
+    def test_applied_variants_match(self):
+        for body in ["Applied.", "Applied, thanks", "Applied!", "Applied",
+                     "Sure, why not. Applied.", "Hi,\n\nApplied.\n\nThanks,\nGuenter"]:
+            with self.subTest(body=body):
+                self.assertEqual(self.kind(body), "lore_applied")
+
+    def test_applied_false_positives_do_not_match(self):
+        for body in ["This cannot be applied.", "The patch cannot be applied. Please rebase.",
+                     "> Applied.\n> thanks", "On Mon, X wrote:\n> Applied.\nLooks wrong.",
+                     "I applied. the fix locally"]:
+            with self.subTest(body=body):
+                self.assertNotEqual(self.kind(body), "lore_applied")
+
+    def test_quoted_changes_and_review_ignored(self):
+        self.assertEqual(self.kind("> NACK, wrong\nLooks fine to me."), "lore_reply")
+        self.assertEqual(self.kind("> Reviewed-by: A <a@b.c>\nthanks"), "lore_reply")
+        self.assertEqual(self.kind("NACK, wrong"), "lore_changes")
+
+    def test_applied_by_maintainer_vs_other(self):
+        def msg(author, body):
+            items = [lore_item("[PATCH] hwmon: (coretemp) X", "Biri", "2026-11-16T08:00:00Z",
+                               "diff --git a/drivers/hwmon/coretemp.c b/x"),
+                     lore_item("Re: [PATCH] hwmon: (coretemp) X", author, "2026-11-16T09:00:00Z", body)]
+            return sentinel.compose_lore_message(sentinel.build_lore_groups(items)[0])["text"]
+        t = msg("Guenter Roeck", "Applied.")
+        self.assertIn("yamayı kabul etti (Applied)", t)
+        t = msg("Random Person", "Applied.")
+        self.assertNotIn("kabul etti", t)
+        self.assertIn("Birisi (Random Person)", t)
+        t = msg("Random Person", "> Applied.\nNo, wrong.")
+        self.assertNotIn("Applied", t.split("Ne oldu?")[1].split("Ne yapmalısın")[0])
+
+
+class ReviewFixesTest(unittest.TestCase):
+    T = "Re: [PATCH] hwmon: (coretemp) Fix TjMax"
+
+    def grp(self, *items):
+        return sentinel.build_lore_groups(list(items))[0]
+
+    def test_reply_quoting_coretemp_diff_stays_yellow(self):
+        body = "On 1/1, Foo wrote:\n> diff --git a/drivers/hwmon/coretemp.c b/x\nApplied."
+        g = self.grp(lore_item(self.T, "Guenter Roeck", "2026-11-16T08:00:00Z", body))
+        self.assertEqual(sentinel.lore_relevance(g), "yellow")
+
+    def test_applied_variants_more(self):
+        for body in ["Applied to hwmon-next.", "Thanks, applied.", "Patch applied.",
+                     "Series applied to hwmon-next."]:
+            self.assertEqual(sentinel.classify_lore(self.T, body), "lore_applied", body)
+        self.assertNotEqual(sentinel.classify_lore(self.T, "It cannot be applied to x."),
+                            "lore_applied")
+
+    def test_maintainers_diff_with_my_m_line_is_maintainers_not_red(self):
+        body = ("diff --git a/MAINTAINERS b/MAINTAINERS\n@@ -1,3 +1,3 @@ CORETEMP HARDWARE MONITORING DRIVER\n"
+                " M:\tAsaf <ycistak@gmail.com>\n-R:\tX\n+R:\tY\n F:\tdrivers/hwmon/coretemp.c\n")
+        g = self.grp(lore_item("[PATCH] MAINTAINERS: update", "Biri", "2026-11-16T08:00:00Z", body))
+        self.assertEqual(sentinel.lore_relevance(g), "maintainers")
+
+    def test_maintainers_neighbor_entry_not_flagged(self):
+        d = ("diff --git a/MAINTAINERS b/MAINTAINERS\n@@ -1,3 +1,3 @@ F:\tdrivers/hwmon/coretemp.c\n"
+             " COUNTER SUBSYSTEM\n-M:\ta\n+M:\tb\n")
+        self.assertFalse(sentinel.touches_maintainers_coretemp(d))
+
+    def test_co_maintainer_with_to_me_not_red(self):
+        body = ("To: Asaf <ycistak@gmail.com>\nSubject: x\n"
+                "diff --git a/drivers/hwmon/coretemp.c b/drivers/hwmon/coretemp.c\n+x")
+        g = self.grp(lore_item("[PATCH] hwmon: (coretemp) Y", "Aveline Noir",
+                               "2026-11-16T08:00:00Z", body))
+        self.assertEqual(sentinel.lore_relevance(g), "yellow")
+
+    def test_my_review_reply_to_other_patch_not_red(self):
+        g = self.grp(
+            lore_item("[PATCH] hwmon: (coretemp) Y", "Aveline Noir", "2026-11-16T08:00:00Z",
+                      "diff --git a/drivers/hwmon/coretemp.c b/x"),
+            lore_item("Re: [PATCH] hwmon: (coretemp) Y", "Asaf Bertizlioğlu",
+                      "2026-11-16T09:00:00Z", "Reviewed-by: Asaf <ycistak@gmail.com>"))
+        self.assertNotEqual(sentinel.lore_relevance(g), "red")
+
+    def test_cc_continuation_without_comma(self):
+        item = {"title": "t", "author": "B", "summary":
+                "Cc: a@b.c, Asaf Bertizlioglu\n<asafbertizlioglu@gmail.com>, x@y.z\nBody"}
+        self.assertEqual(sentinel.mail_mentions(item), (False, True))
+        item["summary"] = "X-Mailer: foo\nTo: a@b.c\nCc: Asaf <ycistak@gmail.com>\nBody"
+        self.assertEqual(sentinel.mail_mentions(item), (False, True))
+
+    def test_dedupe_raises_level_to_highest(self):
+        lore = {"source": "lore", "level": "white", "mids": ["a"], "marks": []}
+        pw = {"source": "patchwork", "level": "red", "is_new": True, "mids": ["a"], "marks": []}
+        out = sentinel.dedupe_messages([pw, lore])
+        self.assertEqual(out[0]["level"], "red")
+
+    def test_empty_date_sorts_last(self):
+        a = {"level": "yellow", "date": ""}
+        b = {"level": "yellow", "date": "2020-01-01"}
+        self.assertEqual(sorted([a, b], key=sentinel.message_sort_key), [b, a])
+
+
 class ReviewTodoTest(unittest.TestCase):
+    def test_todo_texts_have_no_application_wording(self):
+        for t in (sentinel.TODO_REVIEW, sentinel.TODO_GLANCE, sentinel.TODO_MAINTAINERS):
+            self.assertNotIn("başvuru", t)
+            self.assertNotIn("en değerli", t)
+        self.assertIn("Reviewed-by/Tested-by", sentinel.TODO_REVIEW)
+        self.assertIn("Acked-by", sentinel.TODO_REVIEW)
+        self.assertIn("soru sor", sentinel.TODO_REVIEW)
+
+    def test_stable_todo_text(self):
+        items = [lore_item("[PATCH 6.6 12/99] hwmon: (coretemp) X", "Greg", "2026-11-16T08:00:00Z", "b")]
+        for it in items:
+            it["stable"] = True
+        g = sentinel.build_lore_groups(items)[0]
+        text = sentinel.compose_lore_message(g)["text"]
+        self.assertIn("Reviewed-by/Acked-by ver, sorun varsa soru sor", text)
+
     def test_patchwork_todo_by_level(self):
         self.assertEqual(sentinel._patchwork_todo("yellow", "x"), sentinel.TODO_REVIEW)
         self.assertEqual(sentinel._patchwork_todo("white", "x"), sentinel.TODO_GLANCE)
